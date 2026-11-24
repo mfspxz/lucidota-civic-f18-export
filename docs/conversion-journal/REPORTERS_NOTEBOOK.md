@@ -1405,3 +1405,38 @@ is the only statement of that instant anyone quotes.
 Proven with the clocks a million seconds apart in both
 directions, and at the boundary: a held grant dies on the
 wall clock while its civic frame still permits.
+
+Follow-up 18 paginated the receipts export — follow-up
+12's named next lever, collected. Any query string on
+the export route now answers one bounded page: at most
+500 receipts, cloned by a store read that copies
+nothing more, together with the stream's head as of
+the same snapshot — so a reader can walk a chain of
+any length in bounded responses and check the
+reassembled walk against the head it carried, the
+HR-2a completeness shape carried by the walk itself.
+The bare route is byte-identical, the parser is
+strict and answered before credentials, and a cursor
+past the head is an empty page carrying the current
+head, not an error. Journal:
+followup-export-pagination.md; receipts
+f18-001…f18-003.
+
+Process note: the first follow-up 18 lane died
+without a report — the fourth documented instance of
+the pattern — leaving the implementation uncommitted
+in the shared worktree, no tests, no record. A
+completion lane identified the code by content,
+audited it line by line against follow-up 12's
+remainder, and kept it: two lines changed, both
+convicted by the gates (one rustfmt reformat, one
+clippy predicate in the store read). The eight
+missing tests were written (a walk reassembles the
+export at six page sizes and verifies against its
+head; truncation, drops and swaps fail that check;
+both store adapters page identically; the hosted
+gates did not move), and the gates ran on a clean
+export of HEAD + this lane's patch only — fmt clean,
+clippy clean, 182/182 across 48 suites. Both commits
+went through temporary indexes holding only this
+lane's paths; the shared index was never staged.
