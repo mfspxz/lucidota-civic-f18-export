@@ -48,6 +48,21 @@ pub enum ReceiptEvent {
     MilestoneCreated,
     /// Phase 2: a milestone was achieved.
     MilestoneAchieved,
+    /// Phase 3: a place was created.
+    PlaceCreated,
+    /// Phase 3: an event was created.
+    EventCreated,
+    /// Phase 3: a schedule was defined and its occurrences
+    /// materialised (the expansion is part of the same act; the
+    /// receipt detail records the occurrence count).
+    ScheduleDefined,
+    /// Phase 3: a seat on an occurrence was claimed — the
+    /// capacity claim and the reservation are one act, one
+    /// receipt (ST-03).
+    OccurrenceReserved,
+    /// Phase 3: a held reservation was cancelled, releasing its
+    /// seat.
+    ReservationCancelled,
     /// An authorized-context command was denied. Carries the reason
     /// in the receipt's `detail`.
     AuthorizationDenied,

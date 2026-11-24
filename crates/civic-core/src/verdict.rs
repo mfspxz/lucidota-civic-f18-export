@@ -36,6 +36,11 @@ pub enum DenyReason {
     AlreadyExists { entity: String },
     /// The entity is in a state that forbids the transition.
     InvalidState { entity: String, detail: String },
+    /// A capped occurrence has no seat left (Phase 3). The claim
+    /// was evaluated inside the claim transaction itself, so this
+    /// denial is a fact about committed state, never about a
+    /// stale read (ST-03).
+    CapacityExhausted { entity: String, capacity: u32 },
     /// Tenant configuration is invalid (e.g. admin role undefined).
     Configuration(String),
 }

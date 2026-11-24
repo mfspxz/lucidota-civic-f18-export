@@ -10,6 +10,7 @@
 pub mod capability;
 pub mod command;
 pub mod domain;
+pub mod events;
 pub mod id;
 pub mod identity;
 pub mod kernel;
@@ -28,9 +29,14 @@ pub use domain::{
     Assignment, AssignmentState, Dependency, DependencyKind, Milestone, MilestoneState,
     Organization, Project, WorkOrder, WorkOrderState,
 };
+pub use events::{
+    expand, occurrence_id, Event, Place, Reservation, ReservationState, Schedule,
+    ScheduleOccurrence, MAX_OCCURRENCES,
+};
 pub use id::{
-    AssignmentId, DependencyId, MembershipId, MilestoneId, OrganizationId, PersonId, ProjectId,
-    Revision, RoleId, TenantId, WorkOrderId,
+    AssignmentId, DependencyId, EventId, MembershipId, MilestoneId, OccurrenceId, OrganizationId,
+    PersonId, PlaceId, ProjectId, ReservationId, Revision, RoleId, ScheduleId, TenantId,
+    WorkOrderId,
 };
 pub use identity::{AuthenticatedPrincipal, IdentityAssurance, IdentityBinding, Person};
 pub use kernel::{BindError, Kernel};

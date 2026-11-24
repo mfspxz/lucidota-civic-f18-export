@@ -44,6 +44,11 @@ id_type!(AssignmentId);
 id_type!(RoleId);
 id_type!(DependencyId);
 id_type!(MilestoneId);
+id_type!(PlaceId);
+id_type!(EventId);
+id_type!(ScheduleId);
+id_type!(OccurrenceId);
+id_type!(ReservationId);
 
 /// Revision of a tenant-scoped entity. Starts at 1 on creation and
 /// increments by exactly 1 per committed mutation. Every mutation
