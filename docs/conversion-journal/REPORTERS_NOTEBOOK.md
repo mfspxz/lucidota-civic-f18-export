@@ -186,3 +186,76 @@ into `ac31e79`. Corrective commit `65fa504` untracks them;
 history keeps the bloat because history here is append-only.
 Selective staging is not a style preference; it is the rule
 the same mistake keeps teaching.
+
+
+## Phase 4 — resources, offers, needs, inventory (2026-11-24)
+
+The board is gone, and that is the whole entry's headline.
+F-06's kitchen board was one JSON row that every save
+overwrote; Phase 4 is where its subject matter lands, and
+there is no document to overwrite — needs, offers,
+commitments, and observations are separate revisioned
+entities, and the "board" a steward would look at is a
+derived view over the commitment record. ST-06 was already
+PROVEN on membership roles; it is now proven where the
+failure actually lived. The evidence block says so, and the
+state did not move, because it had already been earned.
+
+Interesting:
+The claim counter is `seats_taken` a second time. An offer's
+`claimed` is a field on the entity, writable only inside the
+accept and cancel transactions, and the accept command
+carries no revision and no observed remainder — observation
+and act are the same command, again. A pattern proven twice
+in two domains (ST-03's seats, this phase's quantities) is
+starting to look like the core's one concurrency idea:
+counters live on entities, claims are transactions, and
+nobody ever reads a number and then acts on it.
+
+Interesting:
+A need has no state field, on purpose. "Is this need met?"
+is a question about the commitment record, so it is answered
+by a pure function over that record at read time —
+`committed_quantity`, `fulfilled_quantity` — and never by a
+flag a command sets. Phase 2's Milestone rule (the core never
+stores a derived fact) held without a fight. The cost is
+real and named in the journal: there is no way to *close* a
+need, because closure is a stored fact and nobody has yet
+said what it means. That is an open design question wearing
+no disguise.
+
+Interesting:
+The commitment binds the offerer, not the accepter. The
+accepter's act creates it, but the obligation is the
+offerer's — they are the one who must show up with the
+tents. Fulfil and cancel therefore subject-check against the
+offer's `offered_by`, and a steward with an any-subject grant
+can record someone else's delivery. It reads backwards for
+exactly one moment (the command is named Accept, the person
+on the record is the other party) and then it is obviously
+the only shape that makes fulfilment checkable.
+
+Bad result:
+My first double-claim test deadlocked, and it was my bug,
+not the kernel's: I spawned the first racer and joined it
+before spawning the second, so the first thread waited at
+the two-party barrier for a partner who could never be
+spawned. The run hung and had to be killed. Phase 3's tests
+bind both handles before joining; I wrote one race that way
+(`concurrent_editors_cannot_overwrite`, which passed first
+try) and one the other way. The fix is one reorder. Recorded
+because the failure mode — a test that hangs instead of
+failing — is the expensive kind: it looks like the system's
+fault until you read your own code.
+
+Process note:
+The race loser's refusal in this domain is `InvalidState`
+naming the winner's state, not `Conflict`. The lifecycle arms
+check state before revision (the Phase 2/3 precedent), and
+the pipeline serialises whole commands, so a concurrent
+loser always loads the already-moved entity. `Conflict` is
+what a stale writer gets against a *live* entity. Both are
+typed; neither is a silent overwrite; but a future reader of
+the ST-06 evidence should not expect a Conflict receipt from
+a terminal-state race. The test asserts the exact shape,
+tightened in `542c0a2` after the loose version passed.

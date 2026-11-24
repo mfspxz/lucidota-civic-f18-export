@@ -296,6 +296,28 @@ construction, so this proves one-kernel concurrency; a
 multi-kernel race is Phase 10's mesh question, not claimed
 here. Receipt p2-004.
 
+PHASE 4 EVIDENCE (2026-11-24): the invariant is now proven in
+F-06's own subject matter. The kitchen board's replacement —
+ResourceNeed / ResourceOffer / ResourceCommitment /
+InventoryObservation as separate revisioned entities, totals
+derived from the commitment record, no board document anywhere
+in the core — passes `concurrent_editors_cannot_overwrite()`:
+two editors race opposite transitions (fulfil vs cancel) on
+the same commitment from the same revision, barrier-released
+through the full pipeline; exactly one lands; the loser
+receives `DenyReason::InvalidState` naming the state the
+winner left; and the (commitment state, offer claimed) pair
+is one of the two consistent outcomes — Fulfilled with the
+claim intact, or Cancelled with the claim released exactly
+once — never a torn board. A stale writer arriving afterwards
+is likewise refused and the winner's state survives
+byte-for-byte. The claim form passes too:
+`double_claim_never_overcommits()` — two accepters race one
+offer of 5; exactly one commitment is created, `claimed` ends
+at exactly 5, and the loser receives
+`QuantityExhausted{remaining: 0}`. State unchanged: PROVEN.
+Receipt p4-004.
+
 STATE: PROVEN
 
 ---
