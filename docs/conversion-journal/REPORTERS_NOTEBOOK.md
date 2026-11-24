@@ -983,3 +983,33 @@ CLI lane's in-flight files (civic-tools), which this lane did
 not touch. The five packages this follow-up owns or neighbours
 run 125/125. Recorded because "gates green" claimed against a
 shared tree has to say whose red is showing.
+
+## Follow-up — the `civic` CLI: init / invite / serve (2026-11-24)
+
+Phase 9's named remainder, discharged. The §38 verdict's
+product-level NOT PROVEN for the pal-installable CLI is now
+PROVEN at the level the tests reach: `civic init` writes a
+deployment directory and creates its tenant through the one
+pipeline (bootstrap operator, kernel-minted founder grant,
+receipted); `civic invite` receipts a CreatePerson and
+provisions exactly one binding; `civic serve` runs it. An
+init-produced deployment serves the full §33 slice — the
+16-event chain verifies in order. Journal:
+followup-cli.md; receipts f2-001…f2-003; commit ef3bf2c.
+
+Interesting:
+The CLI needed zero new mechanism — and one composition
+lesson. The §33 slice's worker and verifier authenticate
+with credentials, and in the CLI's world credentials arrive
+WITH invitations, not with person records. The first test
+draft assumed the Phase 8 fixture's shape (everyone
+pre-provisioned); the surface's own flow — invite Bob,
+invite Carol, then play the slice on the tokens the invites
+printed — is both the fix and the more honest proof: the
+pal flow is the fixture now.
+
+Process note (answering the organelle lane's, above):
+their red was this lane's in-flight files, as they said.
+On the final tree the workspace gates run green end-to-end
+by this lane: fmt clean, clippy -D warnings clean, cargo
+test --workspace 129/129.
