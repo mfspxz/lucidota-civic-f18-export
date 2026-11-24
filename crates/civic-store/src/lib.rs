@@ -19,12 +19,15 @@ use civic_core::events::{Event, Place, Reservation, Schedule, ScheduleOccurrence
 use civic_core::forms::{FileAccessGrant, FileReference, FormDefinition, FormRevision, Submission};
 use civic_core::id::{
     AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
-    FormRevisionId, InventoryObservationId, MembershipId, MilestoneId, OccurrenceId,
-    OrganizationId, PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId, ResourceId,
-    ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId,
-    WorkOrderId,
+    FormRevisionId, InventoryObservationId, MembershipId, MessageId, MilestoneId,
+    NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId, PersonId, PlaceId,
+    ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId,
+    Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 use civic_core::identity::{IdentityBinding, Person};
+use civic_core::messaging::{
+    Message, NotificationChannel, NotificationPreference, OutboxEntry,
+};
 use civic_core::receipt::Receipt;
 use civic_core::resources::{
     InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
@@ -32,10 +35,11 @@ use civic_core::resources::{
 use civic_core::store::{
     AssignmentStore, DependencyStore, EventStore, FileAccessGrantStore, FileReferenceStore,
     FormDefinitionStore, GrantStore, IdentityBindingStore, InventoryObservationStore,
-    MembershipStore, MilestoneStore, OccurrenceStore, OrganizationStore, PersonStore, PlaceStore,
-    ProjectStore, ReceiptStore, Repository, ReservationStore, ResourceCommitmentStore,
-    ResourceNeedStore, ResourceOfferStore, ResourceStore, RoleStore, ScheduleStore,
-    StoreCapabilities, StoreError, SubmissionStore, TenantStore, WorkOrderStore,
+    MembershipStore, MessageStore, MilestoneStore, NotificationPreferenceStore, OccurrenceStore,
+    OrganizationStore, OutboxStore, PersonStore, PlaceStore, ProjectStore, ReceiptStore,
+    Repository, ReservationStore, ResourceCommitmentStore, ResourceNeedStore, ResourceOfferStore,
+    ResourceStore, RoleStore, ScheduleStore, StoreCapabilities, StoreError, SubmissionStore,
+    TenantStore, WorkOrderStore,
 };
 use civic_core::tenant::Tenant;
 use sha2::{Digest, Sha256};
@@ -102,8 +106,18 @@ pub struct MemoryStore {
     submissions: BTreeMap<Key, Submission>,
     file_references: BTreeMap<Key, FileReference>,
     file_grants: BTreeMap<Key, FileAccessGrant>,
+    messages: BTreeMap<Key, Message>,
+    preferences: BTreeMap<Key, NotificationPreference>,
+    outbox_entries: BTreeMap<Key, OutboxEntry>,
     receipts: Vec<Receipt>,
     advertised: Option<StoreCapabilities>,
+    /// Test-facing fault injection (Phase 6): when set,
+    /// preference reads fail with `StoreError::Unavailable`.
+    /// Exists so the ST-05 named test can present an adapter
+    /// whose preference store errors — the exact failure the
+    /// source modelled as consent — the same precedent as
+    /// `advertising` above. No production path sets it.
+    preference_read_failure: Option<String>,
 }
 
 impl MemoryStore {
@@ -121,6 +135,23 @@ impl MemoryStore {
         Self {
             advertised: Some(capabilities),
             ..Self::default()
+        }
+    }
+
+    /// A store whose preference reads fail. See the field's
+    /// comment: this is the ST-05 test's failing preference
+    /// store, not a deployment mode.
+    pub fn failing_preference_reads(message: &str) -> Self {
+        Self {
+            preference_read_failure: Some(message.to_string()),
+            ..Self::default()
+        }
+    }
+
+    fn preference_read<T>(&self, value: T) -> Result<T, StoreError> {
+        match &self.preference_read_failure {
+            Some(m) => Err(StoreError::Unavailable(m.clone())),
+            None => Ok(value),
         }
     }
 
@@ -156,6 +187,9 @@ impl MemoryStore {
             "submissions": self.submissions.values().collect::<Vec<_>>(),
             "file_references": self.file_references.values().collect::<Vec<_>>(),
             "file_grants": self.file_grants.values().collect::<Vec<_>>(),
+            "messages": self.messages.values().collect::<Vec<_>>(),
+            "preferences": self.preferences.values().collect::<Vec<_>>(),
+            "outbox_entries": self.outbox_entries.values().collect::<Vec<_>>(),
             "receipts": self.receipts,
         });
         hex::encode(Sha256::digest(
@@ -1096,6 +1130,156 @@ impl FileAccessGrantStore for MemoryStore {
     }
 }
 
+impl MessageStore for MemoryStore {
+    fn get_message(
+        &self,
+        tenant: &TenantId,
+        id: &MessageId,
+    ) -> Result<Option<Message>, StoreError> {
+        Ok(self.messages.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_message(&self, id: &MessageId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .messages
+            .values()
+            .find(|m| m.id == *id)
+            .map(|m| m.tenant.clone()))
+    }
+    fn messages_involving(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<Message>, StoreError> {
+        Ok(self
+            .messages
+            .values()
+            .filter(|m| {
+                m.tenant == *tenant && (m.sender == *person || m.recipients.contains(person))
+            })
+            .cloned()
+            .collect())
+    }
+    fn commit_message(
+        &mut self,
+        expected: Option<Revision>,
+        message: Message,
+    ) -> Result<(), StoreError> {
+        let k = key(&message.tenant, message.id.as_str());
+        check_commit(self.messages.get(&k).map(|m| m.revision), expected, "message")?;
+        self.messages.insert(k, message);
+        Ok(())
+    }
+}
+
+impl NotificationPreferenceStore for MemoryStore {
+    fn get_preference(
+        &self,
+        tenant: &TenantId,
+        id: &NotificationPreferenceId,
+    ) -> Result<Option<NotificationPreference>, StoreError> {
+        Ok(self.preferences.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_preference(
+        &self,
+        id: &NotificationPreferenceId,
+    ) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .preferences
+            .values()
+            .find(|p| p.id == *id)
+            .map(|p| p.tenant.clone()))
+    }
+    fn preference_for(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+        channel: NotificationChannel,
+        category: &str,
+    ) -> Result<Option<NotificationPreference>, StoreError> {
+        self.preference_read(
+            self.preferences
+                .values()
+                .find(|p| {
+                    p.tenant == *tenant
+                        && p.person == *person
+                        && p.channel == channel
+                        && p.category == category
+                })
+                .cloned(),
+        )
+    }
+    fn preferences_for_person(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<NotificationPreference>, StoreError> {
+        self.preference_read(
+            self.preferences
+                .values()
+                .filter(|p| p.tenant == *tenant && p.person == *person)
+                .cloned()
+                .collect(),
+        )
+    }
+    fn commit_preference(
+        &mut self,
+        expected: Option<Revision>,
+        preference: NotificationPreference,
+    ) -> Result<(), StoreError> {
+        let k = key(&preference.tenant, preference.id.as_str());
+        check_commit(
+            self.preferences.get(&k).map(|p| p.revision),
+            expected,
+            "notification preference",
+        )?;
+        self.preferences.insert(k, preference);
+        Ok(())
+    }
+}
+
+impl OutboxStore for MemoryStore {
+    fn get_outbox_entry(
+        &self,
+        tenant: &TenantId,
+        id: &OutboxEntryId,
+    ) -> Result<Option<OutboxEntry>, StoreError> {
+        Ok(self.outbox_entries.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_outbox_entry(&self, id: &OutboxEntryId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .outbox_entries
+            .values()
+            .find(|e| e.id == *id)
+            .map(|e| e.tenant.clone()))
+    }
+    fn outbox_entries_for_recipient(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<OutboxEntry>, StoreError> {
+        Ok(self
+            .outbox_entries
+            .values()
+            .filter(|e| e.tenant == *tenant && e.recipient == *person)
+            .cloned()
+            .collect())
+    }
+    fn commit_outbox_entry(
+        &mut self,
+        expected: Option<Revision>,
+        entry: OutboxEntry,
+    ) -> Result<(), StoreError> {
+        let k = key(&entry.tenant, entry.id.as_str());
+        check_commit(
+            self.outbox_entries.get(&k).map(|e| e.revision),
+            expected,
+            "outbox entry",
+        )?;
+        self.outbox_entries.insert(k, entry);
+        Ok(())
+    }
+}
+
 impl ReceiptStore for MemoryStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
         Ok(self.receipts.clone())
@@ -1302,6 +1486,18 @@ fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
         "put_file_grant" => {
             let g: FileAccessGrant = entity_from(entity)?;
             inner.commit_file_grant(expected_for(g.revision), g)
+        }
+        "put_message" => {
+            let m: Message = entity_from(entity)?;
+            inner.commit_message(expected_for(m.revision), m)
+        }
+        "put_notification_preference" => {
+            let p: NotificationPreference = entity_from(entity)?;
+            inner.commit_preference(expected_for(p.revision), p)
+        }
+        "put_outbox_entry" => {
+            let e: OutboxEntry = entity_from(entity)?;
+            inner.commit_outbox_entry(expected_for(e.revision), e)
         }
         "append_receipt" => {
             let r: Receipt = entity_from(entity)?;
@@ -2064,6 +2260,115 @@ impl FileAccessGrantStore for AppendLogStore {
             "put_file_grant",
             grant,
             self.inner.commit_file_grant(expected, grant.clone())
+        )
+    }
+}
+
+impl MessageStore for AppendLogStore {
+    fn get_message(
+        &self,
+        tenant: &TenantId,
+        id: &MessageId,
+    ) -> Result<Option<Message>, StoreError> {
+        self.inner.get_message(tenant, id)
+    }
+    fn locate_message(&self, id: &MessageId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_message(id)
+    }
+    fn messages_involving(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<Message>, StoreError> {
+        self.inner.messages_involving(tenant, person)
+    }
+    fn commit_message(
+        &mut self,
+        expected: Option<Revision>,
+        message: Message,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_message",
+            message,
+            self.inner.commit_message(expected, message.clone())
+        )
+    }
+}
+
+impl NotificationPreferenceStore for AppendLogStore {
+    fn get_preference(
+        &self,
+        tenant: &TenantId,
+        id: &NotificationPreferenceId,
+    ) -> Result<Option<NotificationPreference>, StoreError> {
+        self.inner.get_preference(tenant, id)
+    }
+    fn locate_preference(
+        &self,
+        id: &NotificationPreferenceId,
+    ) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_preference(id)
+    }
+    fn preference_for(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+        channel: NotificationChannel,
+        category: &str,
+    ) -> Result<Option<NotificationPreference>, StoreError> {
+        self.inner
+            .preference_for(tenant, person, channel, category)
+    }
+    fn preferences_for_person(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<NotificationPreference>, StoreError> {
+        self.inner.preferences_for_person(tenant, person)
+    }
+    fn commit_preference(
+        &mut self,
+        expected: Option<Revision>,
+        preference: NotificationPreference,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_notification_preference",
+            preference,
+            self.inner.commit_preference(expected, preference.clone())
+        )
+    }
+}
+
+impl OutboxStore for AppendLogStore {
+    fn get_outbox_entry(
+        &self,
+        tenant: &TenantId,
+        id: &OutboxEntryId,
+    ) -> Result<Option<OutboxEntry>, StoreError> {
+        self.inner.get_outbox_entry(tenant, id)
+    }
+    fn locate_outbox_entry(&self, id: &OutboxEntryId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_outbox_entry(id)
+    }
+    fn outbox_entries_for_recipient(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<OutboxEntry>, StoreError> {
+        self.inner.outbox_entries_for_recipient(tenant, person)
+    }
+    fn commit_outbox_entry(
+        &mut self,
+        expected: Option<Revision>,
+        entry: OutboxEntry,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_outbox_entry",
+            entry,
+            self.inner.commit_outbox_entry(expected, entry.clone())
         )
     }
 }
