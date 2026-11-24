@@ -72,6 +72,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "civic-skin"
+version = "0.1.0"
+dependencies = [
+ "civic-core",
+ "civic-project",
+ "civic-store",
+ "organelle-manifest",
+ "serde_json",
+]
+
+[[package]]
 name = "civic-store"
 version = "0.1.0"
 dependencies = [
