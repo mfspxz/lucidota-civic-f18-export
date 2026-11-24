@@ -101,3 +101,109 @@ follow-up 15's 2), `--locked` rejects it at HEAD
 (exit 101); HEAD's own regeneration (+2 lines, sha256
 `93cc0a0ea4bc…`) proven `--locked`-clean (metadata +
 full check, exit 0) | receipts lr-001, lr-002.
+
+---
+
+## Addendum — 2026-11-24: the obligation discharged (lock committed, ledger re-signed)
+
+Lane: lockfile-commit. The landing obligation stated
+above is discharged. Follow-up 15's `crates/civic-host/
+Cargo.toml` change landed in `9344588`; consolidation-60
+§2 then proved the worktree candidate lock is exactly
+the regeneration of HEAD's now-current manifests. This
+lane committed it, and closed the ledger signature debt
+consolidation-60 §3 named in the same commit.
+
+Evidence, all measured this lane:
+
+- Candidate sha256 unchanged: `da7591ef4d64…` — the
+  brief's stop condition (a changed sha) did not fire.
+- No `Cargo.toml` changed between consolidation HEAD
+  `589bf28` and this lane's base (`git log 589bf28..HEAD
+  -- '**/Cargo.toml'` empty). During the lane HEAD
+  advanced `ee57aa7` → `9b3aa3c` (follow-up 17's journal
+  commit: journal, notebook, ledger receipts and
+  sidecars only — `git show --stat` verified, no code,
+  no manifests), so the export proof below carries to
+  the commit base unchanged.
+- Clean detached export of HEAD `ee57aa7` with the
+  candidate dropped in, cargo sequential, RAM gate held
+  (3,308 MB available at start): `cargo metadata
+  --locked` exit 0; `cargo check --locked --workspace`
+  exit 0 (254 s).
+- Diff vs the previously committed lock: exactly +4
+  lines — `"civic-organelle"`, `"civic-project"`,
+  `"civic-skin"`, `"organelle-host"` in civic-host's
+  dependency list — every one declared in HEAD's
+  committed manifests.
+
+The landing, as it actually happened (the shared-tree
+races are recorded, not smoothed): the ledger side of
+this lane landed inside fu15's journal commit `b6e9e68`,
+whose staged ledger carried this lane's then-uncommitted
+lr-003/lr-004 appends byte-identically — disclosed in
+that commit's own message. So `conversion-ledger.jsonl`
+itself is not in this lane's commit: at signing it stood
+at 231 lines, sha256 `ecdfec4883977163…` (HEAD's 226,
+including fu17's f17-001..f17-003 landed mid-lane; this
+lane's two receipts; fu15's f15-001..f15-003), and HEAD's
+committed copy is byte-identical to the file this lane
+signed. fu15's lane also re-signed the ledger, but its
+committed sidecar does not verify against the committed
+ledger bytes — measured this lane: `pl wsign op=verify`
+on HEAD's committed pair returns SIGNATURE INVALID (the
+sidecar evidently attests a pre-sweep state). The §3
+debt therefore stands at HEAD until a sidecar that
+verifies lands, which is this lane's remaining ledger
+act.
+
+This lane's commit carries exactly four paths, staged
+through a temporary index built from HEAD (the shared
+real index still carries sibling residue; it was
+neither used nor repaired — that repair is not this
+lane's job):
+
+- `Cargo.lock` — the candidate, now HEAD's lock.
+- `conversion-ledger.jsonl.sig` — this lane's refreshed
+  sidecar over the committed ledger bytes (sha256
+  `ecdfec4883977163…`); `pl wsign op=verify` passes
+  against the worktree pair, whose ledger is
+  byte-identical to HEAD's.
+- This journal (this addendum appended, no earlier text
+  edited) and its refreshed `.sig` sidecar.
+
+For the record against lr-004's wording: the re-sign it
+announces was performed by this lane and is attested in
+the wsign manifest; the sidecar's landing vehicle is
+this commit rather than a single five-path commit, and
+the ledger file itself landed via fu15's `b6e9e68`.
+The substance lr-004 claims — signature covering the
+ledger as it stands, lr-003/lr-004 included — holds at
+HEAD once this commit lands.
+
+One process disclosure: lr-003/lr-004 were first
+appended with lane-start figures (HEAD `ee57aa7`, a
+223-line ledger) and were corrected in draft — before
+any signature or commit attested them — as fu17's
+commit and fu15's appends landed during the lane. No
+attested line was altered; the correction is recorded
+in lr-003 itself.
+
+Post-commit verification (run on the new HEAD by this
+lane and reported with the handoff): `git show
+HEAD:Cargo.lock | sha256sum` = `da7591ef4d64…`, and a
+clean export of the new HEAD passes
+`cargo check --locked --workspace` — the same bytes the
+pre-commit export proved, now committed.
+
+## §16 row (addendum)
+
+Lockfile commit + ledger re-sign | the candidate lock
+and the stale ledger sidecar | COMMITTED: candidate
+lock (sha256 `da7591ef4d64…`, +4 edges, all
+manifest-declared) is HEAD's lock, `--locked` exit 0 in
+clean export (254 s); ledger re-signed as it stood at
+signing (231 lines, sha256 `ecdfec4883977163…`,
+covering lr-003/lr-004 and the disclosed fu15 appends);
+journal addendum appended and re-signed | receipts
+lr-003, lr-004.

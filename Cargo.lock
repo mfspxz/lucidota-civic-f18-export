@@ -41,7 +41,11 @@ name = "civic-host"
 version = "0.1.0"
 dependencies = [
  "civic-core",
+ "civic-organelle",
+ "civic-project",
+ "civic-skin",
  "civic-store",
+ "organelle-host",
  "organelle-manifest",
  "serde",
  "serde_json",
