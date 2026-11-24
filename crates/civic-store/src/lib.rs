@@ -38,8 +38,9 @@ use civic_core::store::{
     NotificationPreferenceStore, OccurrenceStore, OrganizationStore, OutboxStore, PersonStore,
     PlaceStore, ProjectStore, ReceiptStore, Repository, ReservationStore, ResourceCommitmentStore,
     ResourceNeedStore, ResourceOfferStore, ResourceStore, RoleStore, ScheduleStore,
-    StoreCapabilities, StoreError, SubmissionStore, TenantStore, WorkOrderStore,
+    StoreCapabilities, StoreError, SubmissionStore, SyncStore, TenantStore, WorkOrderStore,
 };
+use civic_core::sync::{SyncEntityKind, SyncRecord};
 use civic_core::tenant::Tenant;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -110,6 +111,11 @@ pub struct MemoryStore {
     outbox_entries: BTreeMap<Key, OutboxEntry>,
     documents: BTreeMap<Key, ContentDocument>,
     content_revisions: BTreeMap<Key, ContentRevision>,
+    /// Sync records keyed by (tenant, entity kind name, entity
+    /// id) — Phase 9. Absence of a record IS the LocalOnly
+    /// posture; this map holds only entities whose posture has
+    /// been moved by a command.
+    sync_records: BTreeMap<(String, String, String), SyncRecord>,
     receipts: Vec<Receipt>,
     advertised: Option<StoreCapabilities>,
     /// Test-facing fault injection (Phase 6): when set,
@@ -212,6 +218,7 @@ impl MemoryStore {
             "outbox_entries": self.outbox_entries.values().collect::<Vec<_>>(),
             "documents": self.documents.values().collect::<Vec<_>>(),
             "content_revisions": self.content_revisions.values().collect::<Vec<_>>(),
+            "sync_records": self.sync_records.values().collect::<Vec<_>>(),
             "receipts": self.receipts,
         });
         hex::encode(Sha256::digest(
@@ -1402,6 +1409,64 @@ impl ContentDocumentStore for MemoryStore {
     }
 }
 
+impl SyncStore for MemoryStore {
+    fn get_sync_record(
+        &self,
+        tenant: &TenantId,
+        kind: SyncEntityKind,
+        entity_id: &str,
+    ) -> Result<Option<SyncRecord>, StoreError> {
+        Ok(self
+            .sync_records
+            .get(&(
+                tenant.0.clone(),
+                kind.name().to_string(),
+                entity_id.to_string(),
+            ))
+            .cloned())
+    }
+    fn locate_sync_record(
+        &self,
+        kind: SyncEntityKind,
+        entity_id: &str,
+    ) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .sync_records
+            .values()
+            .find(|r| r.entity_kind == kind && r.entity_id == entity_id)
+            .map(|r| r.tenant.clone()))
+    }
+    fn sync_records_in_tenant(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<SyncRecord>, StoreError> {
+        Ok(self
+            .sync_records
+            .values()
+            .filter(|r| &r.tenant == tenant)
+            .cloned()
+            .collect())
+    }
+    fn commit_sync_record(
+        &mut self,
+        expected: Option<Revision>,
+        record: SyncRecord,
+    ) -> Result<(), StoreError> {
+        let k = (
+            record.tenant.0.clone(),
+            record.entity_kind.name().to_string(),
+            record.entity_id.clone(),
+        );
+        check_commit(
+            self.sync_records.get(&k).map(|r| r.revision),
+            expected,
+            "sync record",
+        )?;
+        self.sync_records.insert(k, record);
+        Ok(())
+    }
+}
+
 impl ReceiptStore for MemoryStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
         Ok(self.receipts.clone())
@@ -1416,7 +1481,12 @@ impl Repository for MemoryStore {}
 
 /// Append-log adapter: a `MemoryStore` whose every committed
 /// mutation is also written as one JSON line to a log file.
-/// Opening an existing log replays it into memory.
+/// Opening an existing log replays it into memory — all of it,
+/// or not at all: a line that cannot be replayed fails the
+/// open with `StoreError::CorruptLog` naming the line, so a
+/// torn final write from a crash mid-append is surfaced, never
+/// silently dropped (Phase 9). This adapter is the local
+/// deployment's durable source of truth (§27, §31-C).
 pub struct AppendLogStore {
     inner: MemoryStore,
     writer: BufWriter<std::fs::File>,
@@ -1430,12 +1500,25 @@ impl AppendLogStore {
         if path.exists() {
             let file = std::fs::File::open(&path)
                 .map_err(|e| StoreError::Unavailable(format!("open log: {e}")))?;
-            for line in BufReader::new(file).lines() {
+            // Replay is all-or-nothing, and every failure names
+            // its line (1-based, blank lines counted — the
+            // number a human gets is the number in their
+            // editor). A line that cannot be replayed is
+            // corruption, whatever its cause: a torn final
+            // line from a crash mid-append lands here as a
+            // parse failure on the last line, and it is
+            // REPORTED — never silently truncated, skipped, or
+            // repaired in place. The store does not open over
+            // a log it cannot fully account for (Phase 9).
+            for (n, line) in BufReader::new(file).lines().enumerate() {
                 let line = line.map_err(|e| StoreError::Unavailable(format!("read log: {e}")))?;
                 if line.trim().is_empty() {
                     continue;
                 }
-                replay_line(&mut inner, &line)?;
+                replay_line(&mut inner, &line).map_err(|e| StoreError::CorruptLog {
+                    line: n + 1,
+                    detail: format!("{e:?}"),
+                })?;
             }
         }
         let file = OpenOptions::new()
@@ -1628,6 +1711,10 @@ fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
         "put_content_revision" => {
             let r: ContentRevision = entity_from(entity)?;
             inner.commit_content_revision(expected_for(r.revision), r)
+        }
+        "put_sync_record" => {
+            let r: SyncRecord = entity_from(entity)?;
+            inner.commit_sync_record(expected_for(r.revision), r)
         }
         "append_receipt" => {
             let r: Receipt = entity_from(entity)?;
@@ -2557,6 +2644,42 @@ impl ContentDocumentStore for AppendLogStore {
             revision,
             self.inner
                 .commit_content_revision(expected, revision.clone())
+        )
+    }
+}
+
+impl SyncStore for AppendLogStore {
+    fn get_sync_record(
+        &self,
+        tenant: &TenantId,
+        kind: SyncEntityKind,
+        entity_id: &str,
+    ) -> Result<Option<SyncRecord>, StoreError> {
+        self.inner.get_sync_record(tenant, kind, entity_id)
+    }
+    fn locate_sync_record(
+        &self,
+        kind: SyncEntityKind,
+        entity_id: &str,
+    ) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_sync_record(kind, entity_id)
+    }
+    fn sync_records_in_tenant(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<SyncRecord>, StoreError> {
+        self.inner.sync_records_in_tenant(tenant)
+    }
+    fn commit_sync_record(
+        &mut self,
+        expected: Option<Revision>,
+        record: SyncRecord,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_sync_record",
+            record,
+            self.inner.commit_sync_record(expected, record.clone())
         )
     }
 }
