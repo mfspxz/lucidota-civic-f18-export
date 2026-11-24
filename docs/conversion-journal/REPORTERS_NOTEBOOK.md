@@ -1612,3 +1612,38 @@ Applied and the receiving chain grows by exactly one. The honest
 wrinkle the test caught first: the host denied the fixture's own write
 for addressing through `..`, receipted the denial, and was right.
 Journal: followup-serve-organelles.md; receipts f21-001…f21-003.
+
+## Follow-up — the hosted unpair verb: the ceremony, served (2026-11-24)
+
+Follow-up 17 built the peer revocation ceremony and
+named its own boundary: the ceremony was operator-local,
+and no hosted unpair verb existed. It exists now —
+`POST /t/{tenant}/mesh/unpair` on follow-up 14's mesh
+surface performs `Kernel::revoke_peer` for the route's
+tenant. The body names only the peer's node; the tenant
+is the route's, so the route cannot be spent on another
+tenant's peer state, and the gate is the surface's own
+tenant-bound principal. Success answers the revocation
+record itself — the same record the deployment log
+holds, provable from either. The kernel's typed
+refusals keep their names on the wire
+(`PeerNotDeclared`, `PeerAlreadyRevoked`), and a
+refused call writes nothing: the kernel reads before
+it records, and the already-open host kernel has no
+rebind trace for the CLI's read-before-write discipline
+to fear. The E2E runs the whole arc over HTTP between
+two real serve processes — exchange, hosted revocation,
+refusals byte-identical, fresh ops refused
+`PeerRevoked` while recorded verdicts stand — then
+rotation the operator's way (re-key, re-pair, serves
+restarted, since serve binds identity and peer state
+at start) and exchange resumes. The gate had a story
+the journal tells in full: the clean-export test run
+was blocked for ~25 minutes by the VM's write-layer
+EPERM episode, the code committed with that state
+named, and the same export then ran 193/193 green
+after the layer cleared — full gates, nothing owed.
+Still open, recorded not settled: no hosted pair verb
+exists, so pairing is operator-local while revocation
+is both. Journal: followup-hosted-unpair.md;
+receipts f22-001…f22-003.
