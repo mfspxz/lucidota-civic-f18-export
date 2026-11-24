@@ -18,12 +18,15 @@ use crate::events::{Event, Place, Reservation, Schedule, ScheduleOccurrence};
 use crate::forms::{FileAccessGrant, FileReference, FormDefinition, FormRevision, Submission};
 use crate::id::{
     AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
-    FormRevisionId, InventoryObservationId, MembershipId, MilestoneId, OccurrenceId,
-    OrganizationId, PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId, ResourceId,
-    ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId,
-    WorkOrderId,
+    FormRevisionId, InventoryObservationId, MembershipId, MessageId, MilestoneId,
+    NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId, PersonId, PlaceId,
+    ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId,
+    Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 use crate::identity::{IdentityBinding, Person};
+use crate::messaging::{
+    Message, NotificationChannel, NotificationPreference, OutboxEntry,
+};
 use crate::receipt::Receipt;
 use crate::resources::{
     InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
@@ -531,6 +534,95 @@ pub trait FileAccessGrantStore {
     ) -> Result<(), StoreError>;
 }
 
+pub trait MessageStore {
+    fn get_message(
+        &self,
+        tenant: &TenantId,
+        id: &MessageId,
+    ) -> Result<Option<Message>, StoreError>;
+    fn locate_message(&self, id: &MessageId) -> Result<Option<TenantId>, StoreError>;
+    /// Every message in this tenant where the person is the
+    /// sender or a recipient. A read for projections and
+    /// tests — note it takes tenant context and is a *store*
+    /// surface: the privacy rule (sender / recipients /
+    /// moderator only) is enforced by the kernel's read
+    /// question, not by this trait.
+    fn messages_involving(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<Message>, StoreError>;
+    fn commit_message(
+        &mut self,
+        expected: Option<Revision>,
+        message: Message,
+    ) -> Result<(), StoreError>;
+}
+
+pub trait NotificationPreferenceStore {
+    fn get_preference(
+        &self,
+        tenant: &TenantId,
+        id: &NotificationPreferenceId,
+    ) -> Result<Option<NotificationPreference>, StoreError>;
+    fn locate_preference(
+        &self,
+        id: &NotificationPreferenceId,
+    ) -> Result<Option<TenantId>, StoreError>;
+    /// The one preference recorded for a (person, channel,
+    /// category) triple, if any. This is the read the
+    /// suppression decision is answered from, and its failure
+    /// mode is the phase's subject: an `Err` here is mapped
+    /// by the kernel to a suppressed entry carrying the
+    /// Unknown — never to a default (ST-05). Note what this
+    /// surface does NOT offer: no defaults read, no
+    /// tenant-level fallback row, no "effective preference"
+    /// that merges a failure into a value.
+    fn preference_for(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+        channel: NotificationChannel,
+        category: &str,
+    ) -> Result<Option<NotificationPreference>, StoreError>;
+    /// Every preference recorded for one person in this
+    /// tenant. A read for projections and tests.
+    fn preferences_for_person(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<NotificationPreference>, StoreError>;
+    fn commit_preference(
+        &mut self,
+        expected: Option<Revision>,
+        preference: NotificationPreference,
+    ) -> Result<(), StoreError>;
+}
+
+pub trait OutboxStore {
+    fn get_outbox_entry(
+        &self,
+        tenant: &TenantId,
+        id: &OutboxEntryId,
+    ) -> Result<Option<OutboxEntry>, StoreError>;
+    fn locate_outbox_entry(&self, id: &OutboxEntryId) -> Result<Option<TenantId>, StoreError>;
+    /// Every outbox entry addressed to one person in this
+    /// tenant, suppressed ones included: the record of what
+    /// was refused, and why, is part of the recipient's
+    /// history — a suppression that left no trace would be
+    /// indistinguishable from the source's silent defaults.
+    fn outbox_entries_for_recipient(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<OutboxEntry>, StoreError>;
+    fn commit_outbox_entry(
+        &mut self,
+        expected: Option<Revision>,
+        entry: OutboxEntry,
+    ) -> Result<(), StoreError>;
+}
+
 pub trait ReceiptStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError>;
     fn append_receipt(&mut self, receipt: Receipt) -> Result<(), StoreError>;
@@ -566,6 +658,9 @@ pub trait Repository:
     + SubmissionStore
     + FileReferenceStore
     + FileAccessGrantStore
+    + MessageStore
+    + NotificationPreferenceStore
+    + OutboxStore
     + ReceiptStore
 {
 }
