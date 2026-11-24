@@ -74,6 +74,10 @@ const ADMIN_ACTIONS: &[&str] = &[
     "workorder.create",
     "workorder.assign",
     "workorder.verify",
+    "dependency.create",
+    "dependency.remove",
+    "milestone.create",
+    "milestone.achieve",
 ];
 
 pub fn config_for(spec: &TenantSpec) -> TenantConfiguration {
@@ -92,13 +96,17 @@ pub fn config_for(spec: &TenantSpec) -> TenantConfiguration {
                 name: spec.worker_role.to_string(),
                 capability_actions: vec![
                     "assignment.accept".to_string(),
+                    "assignment.decline".to_string(),
                     "workorder.complete".to_string(),
                 ],
                 any_subject: false,
             },
             RoleDefinition {
                 name: spec.verifier_role.to_string(),
-                capability_actions: vec!["workorder.verify".to_string()],
+                capability_actions: vec![
+                    "workorder.verify".to_string(),
+                    "assignment.reject".to_string(),
+                ],
                 any_subject: true,
             },
         ],
@@ -305,6 +313,153 @@ pub fn run_slice<S: Repository>(spec: &TenantSpec, kernel: &mut Kernel<S>) -> Ve
         "verify work order",
     );
     events
+}
+
+/// Phase 2 fixture: a booted tenant with the full cast — founder
+/// (admin), worker and verifier persons with memberships and
+/// roles assigned, one organization, one project. The work-order
+/// tests start from here.
+pub fn booted_project() -> (TenantSpec, Kernel<MemoryStore>) {
+    let spec = cute_city();
+    let t = spec.tenant_id;
+    let tid = TenantId::new(t);
+    let mut kernel = memory_kernel(&spec);
+    let alice = Some(principal(FOUNDER, Some(t)));
+    let run = |kernel: &mut Kernel<MemoryStore>,
+               who: Option<civic_core::AuthenticatedPrincipal>,
+               cmd: Command,
+               what: &str| {
+        let out = kernel.execute(&request(t, who, cmd), NOW);
+        assert!(out.is_executed(), "booted_project {what}: {out:?}");
+    };
+    run(
+        &mut kernel,
+        Some(principal(OPERATOR, None)),
+        Command::CreateTenant {
+            tenant: tid.clone(),
+            configuration: Box::new(config_for(&spec)),
+            founder: PersonId::new(FOUNDER),
+        },
+        "create tenant",
+    );
+    for person in [FOUNDER, WORKER, VERIFIER] {
+        run(
+            &mut kernel,
+            alice.clone(),
+            Command::CreatePerson {
+                tenant: tid.clone(),
+                person: PersonId::new(person),
+                display_name: person.to_string(),
+            },
+            "create person",
+        );
+    }
+    run(
+        &mut kernel,
+        alice.clone(),
+        Command::CreateOrganization {
+            tenant: tid.clone(),
+            organization: OrganizationId::new("org-1"),
+            name: "Org One".to_string(),
+        },
+        "create organization",
+    );
+    for (membership, person) in [
+        ("m-alice", FOUNDER),
+        ("m-bob", WORKER),
+        ("m-carol", VERIFIER),
+    ] {
+        run(
+            &mut kernel,
+            alice.clone(),
+            Command::GrantMembership {
+                tenant: tid.clone(),
+                membership: MembershipId::new(membership),
+                person: PersonId::new(person),
+                organization: OrganizationId::new("org-1"),
+            },
+            "grant membership",
+        );
+    }
+    for (membership, role) in [("m-bob", spec.worker_role), ("m-carol", spec.verifier_role)] {
+        run(
+            &mut kernel,
+            alice.clone(),
+            Command::AssignRole {
+                tenant: tid.clone(),
+                membership: MembershipId::new(membership),
+                role: role.to_string(),
+                expected_revision: Revision(1),
+            },
+            "assign role",
+        );
+    }
+    run(
+        &mut kernel,
+        alice,
+        Command::CreateProject {
+            tenant: tid.clone(),
+            project: ProjectId::new("p-1"),
+            organization: OrganizationId::new("org-1"),
+            name: "Project One".to_string(),
+        },
+        "create project",
+    );
+    (spec, kernel)
+}
+
+/// Execute and require success; returns the receipt.
+pub fn exec_ok<S: Repository>(
+    kernel: &mut Kernel<S>,
+    tenant: &str,
+    who: Option<civic_core::AuthenticatedPrincipal>,
+    cmd: Command,
+    what: &str,
+) -> civic_core::Receipt {
+    expect_executed(kernel.execute(&request(tenant, who, cmd), NOW), what)
+}
+
+/// Create a work order in project p-1 as the founder.
+pub fn make_work_order<S: Repository>(
+    kernel: &mut Kernel<S>,
+    spec: &TenantSpec,
+    id: &str,
+    title: &str,
+) {
+    exec_ok(
+        kernel,
+        spec.tenant_id,
+        Some(principal(FOUNDER, Some(spec.tenant_id))),
+        Command::CreateWorkOrder {
+            tenant: TenantId::new(spec.tenant_id),
+            work_order: WorkOrderId::new(id),
+            project: ProjectId::new("p-1"),
+            title: title.to_string(),
+        },
+        "create work order",
+    );
+}
+
+/// Assign a work order to the standard worker as the founder.
+pub fn assign<S: Repository>(
+    kernel: &mut Kernel<S>,
+    spec: &TenantSpec,
+    assignment: &str,
+    work_order: &str,
+    assignee: &str,
+) {
+    exec_ok(
+        kernel,
+        spec.tenant_id,
+        Some(principal(FOUNDER, Some(spec.tenant_id))),
+        Command::AssignWorkOrder {
+            tenant: TenantId::new(spec.tenant_id),
+            assignment: AssignmentId::new(assignment),
+            work_order: WorkOrderId::new(work_order),
+            assignee: PersonId::new(assignee),
+        },
+        "assign work order",
+    );
 }
 
 /// Mission §34's receipt chain for the slice, verbatim.
