@@ -114,6 +114,20 @@
 //! because someone presents them, and leave the same way —
 //! the transport moved; the exchange discipline did not.
 //!
+//! The two openings compose (follow-up 19).
+//! `Host::start_with_organelles_and_mesh` starts a
+//! deployment that is a mesh node AND links an organelle
+//! host. There was never a composition problem to solve —
+//! `start_impl` takes the identity and the bindings as
+//! independent options, and each surface's gates are its
+//! own — only a public opening that passed both was
+//! missing. The surfaces share the one kernel, the one
+//! pipeline and the one lock; neither lends the other
+//! authority: a tool call still mints from the caller's
+//! own effective capabilities, and an imported operation
+//! still faces re-execution, whichever surface was used
+//! first.
+//!
 //! The rendered skin (follow-up 15) is the read surface one
 //! layer further out still: `GET /t/{tenant}/skin` serves
 //! follow-up 11's page — civic-skin's rendering of the
@@ -326,6 +340,32 @@ impl<S: Repository + Send + 'static> Host<S> {
         tool_bindings: Vec<ToolBinding>,
     ) -> Result<Self, HostError> {
         Self::start_impl(store, config, Some((organelles, tool_bindings)), None)
+    }
+
+    /// Start a hosted deployment with an organelle host
+    /// linked AND as a mesh node (follow-up 19): the
+    /// composition of `start_with_organelles` and
+    /// `start_with_mesh`, and nothing more. `start_impl`
+    /// has always taken the two openings as independent
+    /// options — the kernel binds through `bind_mesh` when
+    /// an identity is supplied, the tools surface binds
+    /// against the organelle host's live manifests when
+    /// bindings are declared — so this constructor passes
+    /// both through, in the same order, under the same
+    /// fail-closed startup: a misdeclared binding refuses
+    /// startup exactly as it does without an identity, an
+    /// expired capability still refuses at minting, and an
+    /// imported operation still faces `import_op`'s
+    /// re-execution. The surfaces share one kernel and one
+    /// pipeline, never each other's authority.
+    pub fn start_with_organelles_and_mesh(
+        store: S,
+        config: HostConfig,
+        organelles: Arc<OrganelleHost>,
+        tool_bindings: Vec<ToolBinding>,
+        node: NodeIdentity,
+    ) -> Result<Self, HostError> {
+        Self::start_impl(store, config, Some((organelles, tool_bindings)), Some(node))
     }
 
     fn start_impl(
