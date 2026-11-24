@@ -14,9 +14,11 @@
 
 use crate::capability::{CapabilityGrant, Membership, Role};
 use crate::domain::{Assignment, Dependency, Milestone, Organization, Project, WorkOrder};
+use crate::events::{Event, Place, Reservation, Schedule, ScheduleOccurrence};
 use crate::id::{
-    AssignmentId, DependencyId, MembershipId, MilestoneId, OrganizationId, PersonId, ProjectId,
-    Revision, RoleId, TenantId, WorkOrderId,
+    AssignmentId, DependencyId, EventId, MembershipId, MilestoneId, OccurrenceId, OrganizationId,
+    PersonId, PlaceId, ProjectId, ReservationId, Revision, RoleId, ScheduleId, TenantId,
+    WorkOrderId,
 };
 use crate::identity::{IdentityBinding, Person};
 use crate::receipt::Receipt;
@@ -227,6 +229,80 @@ pub trait MilestoneStore {
     ) -> Result<(), StoreError>;
 }
 
+pub trait PlaceStore {
+    fn get_place(&self, tenant: &TenantId, id: &PlaceId) -> Result<Option<Place>, StoreError>;
+    fn locate_place(&self, id: &PlaceId) -> Result<Option<TenantId>, StoreError>;
+    fn commit_place(&mut self, expected: Option<Revision>, place: Place) -> Result<(), StoreError>;
+}
+
+pub trait EventStore {
+    fn get_event(&self, tenant: &TenantId, id: &EventId) -> Result<Option<Event>, StoreError>;
+    fn locate_event(&self, id: &EventId) -> Result<Option<TenantId>, StoreError>;
+    fn commit_event(&mut self, expected: Option<Revision>, event: Event) -> Result<(), StoreError>;
+}
+
+pub trait ScheduleStore {
+    fn get_schedule(
+        &self,
+        tenant: &TenantId,
+        id: &ScheduleId,
+    ) -> Result<Option<Schedule>, StoreError>;
+    fn locate_schedule(&self, id: &ScheduleId) -> Result<Option<TenantId>, StoreError>;
+    fn commit_schedule(
+        &mut self,
+        expected: Option<Revision>,
+        schedule: Schedule,
+    ) -> Result<(), StoreError>;
+}
+
+pub trait OccurrenceStore {
+    fn get_occurrence(
+        &self,
+        tenant: &TenantId,
+        id: &OccurrenceId,
+    ) -> Result<Option<ScheduleOccurrence>, StoreError>;
+    fn locate_occurrence(&self, id: &OccurrenceId) -> Result<Option<TenantId>, StoreError>;
+    /// Every materialised occurrence of one schedule in this
+    /// tenant, in expansion order. A read for projections and
+    /// tests — note what it is NOT: there is no method anywhere
+    /// in this surface that reports remaining capacity, and no
+    /// commit path for `seats_taken` outside the kernel's
+    /// reserve/cancel transactions (ST-03).
+    fn occurrences_for_schedule(
+        &self,
+        tenant: &TenantId,
+        schedule: &ScheduleId,
+    ) -> Result<Vec<ScheduleOccurrence>, StoreError>;
+    fn commit_occurrence(
+        &mut self,
+        expected: Option<Revision>,
+        occurrence: ScheduleOccurrence,
+    ) -> Result<(), StoreError>;
+}
+
+pub trait ReservationStore {
+    fn get_reservation(
+        &self,
+        tenant: &TenantId,
+        id: &ReservationId,
+    ) -> Result<Option<Reservation>, StoreError>;
+    fn locate_reservation(&self, id: &ReservationId) -> Result<Option<TenantId>, StoreError>;
+    /// Every reservation ever made against one occurrence in
+    /// this tenant, cancelled ones included: the kernel reads
+    /// this to refuse a duplicate hold, and the record of who
+    /// held a seat is part of the occurrence's history.
+    fn reservations_for_occurrence(
+        &self,
+        tenant: &TenantId,
+        occurrence: &OccurrenceId,
+    ) -> Result<Vec<Reservation>, StoreError>;
+    fn commit_reservation(
+        &mut self,
+        expected: Option<Revision>,
+        reservation: Reservation,
+    ) -> Result<(), StoreError>;
+}
+
 pub trait ReceiptStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError>;
     fn append_receipt(&mut self, receipt: Receipt) -> Result<(), StoreError>;
@@ -248,6 +324,11 @@ pub trait Repository:
     + AssignmentStore
     + DependencyStore
     + MilestoneStore
+    + PlaceStore
+    + EventStore
+    + ScheduleStore
+    + OccurrenceStore
+    + ReservationStore
     + ReceiptStore
 {
 }

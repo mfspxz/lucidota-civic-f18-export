@@ -10,9 +10,10 @@
 //! (§3: disagreement is ambiguity, and ambiguity is DENY).
 
 use crate::domain::DependencyKind;
+use crate::events::MAX_OCCURRENCES;
 use crate::id::{
-    AssignmentId, DependencyId, MembershipId, MilestoneId, OrganizationId, PersonId, ProjectId,
-    Revision, TenantId, WorkOrderId,
+    AssignmentId, DependencyId, EventId, MembershipId, MilestoneId, OccurrenceId, OrganizationId,
+    PersonId, PlaceId, ProjectId, ReservationId, Revision, ScheduleId, TenantId, WorkOrderId,
 };
 use crate::tenant::TenantConfiguration;
 use serde::{Deserialize, Serialize};
@@ -120,6 +121,52 @@ pub enum Command {
         milestone: MilestoneId,
         expected_revision: Revision,
     },
+    CreatePlace {
+        tenant: TenantId,
+        place: PlaceId,
+        name: String,
+    },
+    CreateEvent {
+        tenant: TenantId,
+        event: EventId,
+        title: String,
+        place: Option<PlaceId>,
+    },
+    DefineSchedule {
+        tenant: TenantId,
+        schedule: ScheduleId,
+        event: EventId,
+        /// Unix seconds at which occurrence 0 starts.
+        first_start: i64,
+        /// Days between consecutive occurrence starts (>= 1).
+        interval_days: u32,
+        /// Occurrences to materialise (1..=MAX_OCCURRENCES).
+        occurrence_count: u32,
+        /// Length of each occurrence, seconds (> 0).
+        duration_seconds: i64,
+        /// Per-occurrence reservation cap; `None` = uncapped,
+        /// `Some(0)` is a schema error.
+        capacity: Option<u32>,
+    },
+    ReserveOccurrence {
+        tenant: TenantId,
+        reservation: ReservationId,
+        occurrence: OccurrenceId,
+        /// Whose seat this is (subject-checked: a self-only
+        /// capability may only reserve for the principal).
+        person: PersonId,
+        // Deliberately NO expected revision and NO observed
+        // capacity: the claim is evaluated against committed
+        // state inside the kernel transaction (ST-03). A
+        // client-side capacity observation carried on the
+        // command would be the source's count-then-insert race
+        // wearing a typed costume.
+    },
+    CancelReservation {
+        tenant: TenantId,
+        reservation: ReservationId,
+        expected_revision: Revision,
+    },
 }
 
 /// The capability a command requires: `(action, object_type)`.
@@ -152,6 +199,11 @@ pub const KNOWN_ACTIONS: &[(&str, &str)] = &[
     ("dependency.remove", "Dependency"),
     ("milestone.create", "Milestone"),
     ("milestone.achieve", "Milestone"),
+    ("place.create", "Place"),
+    ("event.create", "Event"),
+    ("schedule.define", "Schedule"),
+    ("reservation.create", "Reservation"),
+    ("reservation.cancel", "Reservation"),
 ];
 
 pub fn object_type_for_action(action: &str) -> Option<&'static str> {
@@ -180,7 +232,12 @@ impl Command {
             | Command::AddDependency { tenant, .. }
             | Command::RemoveDependency { tenant, .. }
             | Command::CreateMilestone { tenant, .. }
-            | Command::AchieveMilestone { tenant, .. } => tenant,
+            | Command::AchieveMilestone { tenant, .. }
+            | Command::CreatePlace { tenant, .. }
+            | Command::CreateEvent { tenant, .. }
+            | Command::DefineSchedule { tenant, .. }
+            | Command::ReserveOccurrence { tenant, .. }
+            | Command::CancelReservation { tenant, .. } => tenant,
         }
     }
 
@@ -204,6 +261,11 @@ impl Command {
             Command::RemoveDependency { .. } => ("dependency.remove", "Dependency"),
             Command::CreateMilestone { .. } => ("milestone.create", "Milestone"),
             Command::AchieveMilestone { .. } => ("milestone.achieve", "Milestone"),
+            Command::CreatePlace { .. } => ("place.create", "Place"),
+            Command::CreateEvent { .. } => ("event.create", "Event"),
+            Command::DefineSchedule { .. } => ("schedule.define", "Schedule"),
+            Command::ReserveOccurrence { .. } => ("reservation.create", "Reservation"),
+            Command::CancelReservation { .. } => ("reservation.cancel", "Reservation"),
         };
         RequiredCapability {
             action,
@@ -407,6 +469,75 @@ impl Command {
             } => {
                 non_empty("tenant id", tenant.as_str())?;
                 non_empty("milestone id", milestone.as_str())?;
+            }
+            Command::CreatePlace {
+                tenant,
+                place,
+                name,
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("place id", place.as_str())?;
+                non_empty("place name", name)?;
+            }
+            Command::CreateEvent {
+                tenant,
+                event,
+                title,
+                place,
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("event id", event.as_str())?;
+                non_empty("event title", title)?;
+                if let Some(p) = place {
+                    non_empty("place id", p.as_str())?;
+                }
+            }
+            Command::DefineSchedule {
+                tenant,
+                schedule,
+                event,
+                interval_days,
+                occurrence_count,
+                duration_seconds,
+                capacity,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("schedule id", schedule.as_str())?;
+                non_empty("event id", event.as_str())?;
+                if *occurrence_count == 0 || *occurrence_count > MAX_OCCURRENCES {
+                    return Err(format!(
+                        "occurrence_count must be in 1..={MAX_OCCURRENCES}"
+                    ));
+                }
+                if *interval_days == 0 {
+                    return Err("interval_days must be at least 1".to_string());
+                }
+                if *duration_seconds <= 0 {
+                    return Err("duration_seconds must be positive".to_string());
+                }
+                if *capacity == Some(0) {
+                    return Err(
+                        "capacity Some(0) admits no one; use None for uncapped".to_string()
+                    );
+                }
+            }
+            Command::ReserveOccurrence {
+                tenant,
+                reservation,
+                occurrence,
+                person,
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("reservation id", reservation.as_str())?;
+                non_empty("occurrence id", occurrence.as_str())?;
+                non_empty("person id", person.as_str())?;
+            }
+            Command::CancelReservation {
+                tenant, reservation, ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("reservation id", reservation.as_str())?;
             }
         }
         Ok(())
