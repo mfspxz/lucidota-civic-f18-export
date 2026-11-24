@@ -134,8 +134,7 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<HttpRequest>> {
             .split_once(':')
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed header"))?;
         let (name, value) = (name.trim().to_string(), value.trim().to_string());
-        if name.eq_ignore_ascii_case("transfer-encoding")
-            && !value.eq_ignore_ascii_case("identity")
+        if name.eq_ignore_ascii_case("transfer-encoding") && !value.eq_ignore_ascii_case("identity")
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -147,10 +146,7 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<HttpRequest>> {
                 .parse()
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad content-length"))?;
             if content_length > MAX_BODY_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "body too large",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
             }
         }
         headers.push((name, value));
@@ -178,7 +174,5 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<HttpRequest>> {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }

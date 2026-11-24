@@ -206,8 +206,7 @@ impl<S: Repository + Send + 'static> Host<S> {
             }
         }
 
-        let kernel = Kernel::bind(store, config.bootstrap_grants)
-            .map_err(HostError::KernelBind)?;
+        let kernel = Kernel::bind(store, config.bootstrap_grants).map_err(HostError::KernelBind)?;
         Ok(Self {
             kernel: Mutex::new(kernel),
             credentials: config.credentials,
@@ -222,7 +221,11 @@ impl<S: Repository + Send + 'static> Host<S> {
     /// yields NO principal. The kernel then decides what an
     /// unauthenticated request may do (for mutations: nothing,
     /// receipted).
-    fn resolve_principal(&self, kernel: &Kernel<S>, req: &HttpRequest) -> Option<AuthenticatedPrincipal> {
+    fn resolve_principal(
+        &self,
+        kernel: &Kernel<S>,
+        req: &HttpRequest,
+    ) -> Option<AuthenticatedPrincipal> {
         let token = req
             .header("authorization")?
             .strip_prefix("Bearer ")
@@ -231,7 +234,10 @@ impl<S: Repository + Send + 'static> Host<S> {
             .credentials
             .iter()
             .find(|c| token_eq(&c.token, token))?;
-        let binding = kernel.store().get_binding(&cred.tenant, &cred.binding).ok()??;
+        let binding = kernel
+            .store()
+            .get_binding(&cred.tenant, &cred.binding)
+            .ok()??;
         Some(AuthenticatedPrincipal::new(
             binding.person,
             cred.assurance,
@@ -258,7 +264,11 @@ impl<S: Repository + Send + 'static> Host<S> {
         let host_tenant = req
             .header("host")
             .map(|h| h.to_ascii_lowercase())
-            .and_then(|h| self.host_routes.get(h.split(':').next().unwrap_or("")).cloned());
+            .and_then(|h| {
+                self.host_routes
+                    .get(h.split(':').next().unwrap_or(""))
+                    .cloned()
+            });
         match (path_tenant, host_tenant) {
             (Some(p), Some(h)) if TenantId::new(p) != h => Err(DenyReason::AmbiguousTenant),
             (Some(p), _) => Ok(TenantId::new(p)),
@@ -286,10 +296,7 @@ impl<S: Repository + Send + 'static> Host<S> {
             ["commands"] => self.handle_commands(path_tenant, req, now),
             ["receipts"] => self.handle_receipts(path_tenant, req),
             ["content", document] => self.handle_content(path_tenant, document, req),
-            _ => HttpResponse::json(
-                404,
-                &serde_json::json!({ "error": "no such route" }),
-            ),
+            _ => HttpResponse::json(404, &serde_json::json!({ "error": "no such route" })),
         }
     }
 
