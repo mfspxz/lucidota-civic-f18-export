@@ -7,6 +7,7 @@
 //! reaches the same mutation path in `kernel::Kernel`. Deployment
 //! topology and tenant vocabulary vary; semantics do not.
 
+pub mod budget;
 pub mod capability;
 pub mod command;
 pub mod content;
@@ -26,6 +27,7 @@ pub mod sync;
 pub mod tenant;
 pub mod verdict;
 
+pub use budget::{UsageBudget, UsageRecord};
 pub use capability::{
     Capability, CapabilityGrant, CapabilityRequest, Membership, MembershipState, ObjectScope, Role,
     SubjectScope,

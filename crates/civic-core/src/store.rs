@@ -796,6 +796,46 @@ pub trait ConflictStore {
     ) -> Result<(), StoreError>;
 }
 
+/// Usage budgets and their accounting records (Phase 12,
+/// ST-08). Budgets are deployment-provisioned records, like
+/// peer declarations: `commit_budget` is revision-checked so
+/// a re-provision must name the revision it replaces. The
+/// accounting surface is deliberately separate from every
+/// other store surface: the kernel's budget check reads ONLY
+/// through this trait, so an adapter whose accounting reads
+/// fail fails exactly the budget-subject principals' commands
+/// — with `Unknown`, never with a silent zero (F-08). Note
+/// what this surface does NOT offer: no "usage so far across
+/// all tenants" read, and no delete — a window rolls over by
+/// committing a fresh record, the old count stays in the
+/// adapter's history (append-log lines), never erased.
+pub trait UsageStore {
+    fn get_budget(
+        &self,
+        tenant: &TenantId,
+        principal: &PersonId,
+    ) -> Result<Option<crate::budget::UsageBudget>, StoreError>;
+    fn commit_budget(
+        &mut self,
+        expected: Option<Revision>,
+        budget: crate::budget::UsageBudget,
+    ) -> Result<(), StoreError>;
+    /// The current accounting record for one principal, if a
+    /// claim has ever been made. An `Err` here is the F-08
+    /// failure presented honestly: the kernel maps it to
+    /// Unknown and the command does not run.
+    fn get_usage(
+        &self,
+        tenant: &TenantId,
+        principal: &PersonId,
+    ) -> Result<Option<crate::budget::UsageRecord>, StoreError>;
+    fn commit_usage(
+        &mut self,
+        expected: Option<Revision>,
+        record: crate::budget::UsageRecord,
+    ) -> Result<(), StoreError>;
+}
+
 /// The full repository surface the kernel binds to. One adapter
 /// implements all of it; the traits stay narrow so a later phase
 /// can split backends per entity without touching the kernel.
@@ -835,5 +875,6 @@ pub trait Repository:
     + PeerStore
     + OpLogStore
     + ConflictStore
+    + UsageStore
 {
 }

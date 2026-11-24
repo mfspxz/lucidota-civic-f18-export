@@ -57,6 +57,15 @@ pub enum DenyReason {
     /// and capable, and still hold no grant for this reference
     /// (ST-04).
     FileAccessDenied { entity: String },
+    /// A budget-subject principal (an automation / assistant,
+    /// §8) has exhausted its provisioned usage budget for the
+    /// current window (Phase 12, ST-08). The count behind this
+    /// denial was claimed inside the pipeline itself, so it is
+    /// a fact about committed accounting state, never about a
+    /// stale read — and an *unreadable* accounting record is
+    /// not this denial but `Unknown`: the two failures are
+    /// never collapsed (F-08).
+    BudgetExhausted { limit: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
