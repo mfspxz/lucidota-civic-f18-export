@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/civic-core", "crates/civic-store", "crates/civic-host", "crates/civic-project", "crates/civic-tools"]
+members = ["crates/civic-core", "crates/civic-store", "crates/civic-host", "crates/civic-project", "crates/civic-tools", "crates/civic-organelle"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -16,3 +16,4 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 # Mirrors ref-keystore's dependency shape for key generation.
 rand_core = { version = "0.6", features = ["getrandom"] }
 organelle-manifest = { path = "../organelles/crates/organelle-manifest" }
+organelle-host = { path = "../organelles/crates/organelle-host" }
