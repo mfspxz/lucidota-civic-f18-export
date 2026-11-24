@@ -40,6 +40,7 @@ use civic_core::store::{
     IdentityBindingStore, InventoryObservationStore, MembershipStore, MessageStore, MilestoneStore,
     NotificationPreferenceStore, OccurrenceStore, OpLogStore, OrganizationStore, OutboxStore,
     PeerStore, PersonStore, PlaceStore, ProjectStore, ReceiptStore, Repository, ReservationStore,
+    UsageStore,
     ResourceCommitmentStore, ResourceNeedStore, ResourceOfferStore, ResourceStore, RoleStore,
     ScheduleStore, StoreCapabilities, StoreError, SubmissionStore, SyncStore, TenantStore,
     WorkOrderStore,
@@ -142,6 +143,23 @@ pub struct MemoryStore {
     /// source modelled as consent — the same precedent as
     /// `advertising` above. No production path sets it.
     preference_read_failure: Option<String>,
+    /// Usage budgets keyed by (tenant, principal) — Phase 12.
+    /// Deployment-provisioned records (ST-08).
+    budgets: BTreeMap<Key, civic_core::UsageBudget>,
+    /// Usage accounting records keyed by (tenant, principal)
+    /// — Phase 12. One current record per principal; window
+    /// rollovers replace it through revision-checked commits.
+    usage: BTreeMap<Key, civic_core::UsageRecord>,
+    /// Test-facing fault injection (Phase 12): when set,
+    /// `get_usage` fails with `StoreError::Unavailable` —
+    /// the F-08 failure (the accounting ledger cannot be
+    /// read) presented to the ST-08 named test. Note the
+    /// fault is scoped to the *accounting* read, exactly as
+    /// the source's failure was scoped to its usage table:
+    /// budget records still read, every other surface still
+    /// works, and only budget-subject principals are gated
+    /// by this surface at all. No production path sets it.
+    usage_read_failure: Option<String>,
     /// Test-facing fault injection (Phase 6): when set,
     /// `preference_for` returns a row naming a *different*
     /// person than the one asked about — an incoherent read,
@@ -167,6 +185,16 @@ impl MemoryStore {
     pub fn advertising(capabilities: StoreCapabilities) -> Self {
         Self {
             advertised: Some(capabilities),
+            ..Self::default()
+        }
+    }
+
+    /// A store whose usage-accounting reads fail. See the
+    /// field's comment: this is the ST-08 test's failing
+    /// accounting store, not a deployment mode.
+    pub fn failing_usage_reads(message: &str) -> Self {
+        Self {
+            usage_read_failure: Some(message.to_string()),
             ..Self::default()
         }
     }
@@ -240,6 +268,8 @@ impl MemoryStore {
             "op_records": self.op_records.values().collect::<Vec<_>>(),
             "applied_ops": self.applied_ops.values().collect::<Vec<_>>(),
             "conflicts": self.conflicts.values().collect::<Vec<_>>(),
+            "budgets": self.budgets.values().collect::<Vec<_>>(),
+            "usage": self.usage.values().collect::<Vec<_>>(),
             "receipts": self.receipts,
         });
         hex::encode(Sha256::digest(
@@ -1588,6 +1618,57 @@ impl ConflictStore for MemoryStore {
     }
 }
 
+impl UsageStore for MemoryStore {
+    fn get_budget(
+        &self,
+        tenant: &TenantId,
+        principal: &PersonId,
+    ) -> Result<Option<civic_core::UsageBudget>, StoreError> {
+        Ok(self.budgets.get(&key(tenant, principal.as_str())).cloned())
+    }
+    fn commit_budget(
+        &mut self,
+        expected: Option<Revision>,
+        budget: civic_core::UsageBudget,
+    ) -> Result<(), StoreError> {
+        let k = key(&budget.tenant, budget.principal.as_str());
+        check_commit(
+            self.budgets.get(&k).map(|b| b.revision),
+            expected,
+            "usage budget",
+        )?;
+        self.budgets.insert(k, budget);
+        Ok(())
+    }
+    fn get_usage(
+        &self,
+        tenant: &TenantId,
+        principal: &PersonId,
+    ) -> Result<Option<civic_core::UsageRecord>, StoreError> {
+        // The ST-08 fault surface: when the injection is set,
+        // the accounting read fails — the exact presentation
+        // of the source's missing `assistant_usage` table.
+        if let Some(m) = &self.usage_read_failure {
+            return Err(StoreError::Unavailable(m.clone()));
+        }
+        Ok(self.usage.get(&key(tenant, principal.as_str())).cloned())
+    }
+    fn commit_usage(
+        &mut self,
+        expected: Option<Revision>,
+        record: civic_core::UsageRecord,
+    ) -> Result<(), StoreError> {
+        let k = key(&record.tenant, record.principal.as_str());
+        check_commit(
+            self.usage.get(&k).map(|u| u.revision),
+            expected,
+            "usage record",
+        )?;
+        self.usage.insert(k, record);
+        Ok(())
+    }
+}
+
 impl ReceiptStore for MemoryStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
         Ok(self.receipts.clone())
@@ -1852,6 +1933,14 @@ fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
         "put_conflict" => {
             let c: ConflictRecord = entity_from(entity)?;
             inner.commit_conflict(expected_for(c.revision), c)
+        }
+        "put_budget" => {
+            let b: civic_core::UsageBudget = entity_from(entity)?;
+            inner.commit_budget(expected_for(b.revision), b)
+        }
+        "put_usage" => {
+            let u: civic_core::UsageRecord = entity_from(entity)?;
+            inner.commit_usage(expected_for(u.revision), u)
         }
         "append_receipt" => {
             let r: Receipt = entity_from(entity)?;
@@ -2882,6 +2971,47 @@ impl ConflictStore for AppendLogStore {
             "put_conflict",
             record,
             self.inner.commit_conflict(expected, record.clone())
+        )
+    }
+}
+
+impl UsageStore for AppendLogStore {
+    fn get_budget(
+        &self,
+        tenant: &TenantId,
+        principal: &PersonId,
+    ) -> Result<Option<civic_core::UsageBudget>, StoreError> {
+        self.inner.get_budget(tenant, principal)
+    }
+    fn commit_budget(
+        &mut self,
+        expected: Option<Revision>,
+        budget: civic_core::UsageBudget,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_budget",
+            budget,
+            self.inner.commit_budget(expected, budget.clone())
+        )
+    }
+    fn get_usage(
+        &self,
+        tenant: &TenantId,
+        principal: &PersonId,
+    ) -> Result<Option<civic_core::UsageRecord>, StoreError> {
+        self.inner.get_usage(tenant, principal)
+    }
+    fn commit_usage(
+        &mut self,
+        expected: Option<Revision>,
+        record: civic_core::UsageRecord,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_usage",
+            record,
+            self.inner.commit_usage(expected, record.clone())
         )
     }
 }
