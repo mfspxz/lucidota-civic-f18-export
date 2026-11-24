@@ -1496,3 +1496,31 @@ still cannot link organelles, because no bindings
 configuration source exists. That's a deployment
 design question, and the journal names it rather
 than inventing one.
+
+## Follow-up — peer revocation: the ceremony (2026-11-24)
+
+Phase 10 left declarations with no retirement path and
+follow-up 9 refused `civic mesh unpair` because the
+concept did not exist. It exists now. A `PeerRevocation`
+names the exact declaration it retires; the kernel
+writes it as a deployment act — not a chain receipt,
+follow-up 9's mapping — and the declaration leaves the
+in-force set while both records survive in the
+append-only log. Imports from a revoked origin refuse
+as `PeerRevoked`, a verdict distinct from never-declared
+because the record should say trust was withdrawn, not
+that it never existed; verdicts recorded before the
+revocation stand untouched, because idempotence is
+step 1 of import and the peer check is step 3.
+Rotation needed no primitive: revoke, then the ordinary
+pairing path records the new key, and a captured
+old-key operation dies at the signature check. The
+CLI's `mesh unpair` refuses from a store read before
+opening the kernel — a refused ceremony changes
+nothing, not even the rebind trace — and `mesh peers`
+lists in-force revocations as REVOKED lines. Two of
+the lane's own bugs were caught by its tests: a restart
+digest compared across a rebind (Phase 10's lesson,
+re-learned), and an unpair that opened the kernel
+before refusing. Journal: followup-peer-revocation.md;
+receipts f17-001…f17-003.
