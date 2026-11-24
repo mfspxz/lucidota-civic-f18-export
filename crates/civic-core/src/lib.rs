@@ -15,6 +15,7 @@ pub mod forms;
 pub mod id;
 pub mod identity;
 pub mod kernel;
+pub mod messaging;
 pub mod policy;
 pub mod receipt;
 pub mod resources;
@@ -42,13 +43,17 @@ pub use forms::{
 };
 pub use id::{
     AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
-    FormRevisionId, InventoryObservationId, MembershipId, MilestoneId, OccurrenceId,
-    OrganizationId, PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId, ResourceId,
-    ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId,
-    WorkOrderId,
+    FormRevisionId, InventoryObservationId, MembershipId, MessageId, MilestoneId,
+    NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId, PersonId, PlaceId,
+    ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId,
+    Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 pub use identity::{AuthenticatedPrincipal, IdentityAssurance, IdentityBinding, Person};
 pub use kernel::{BindError, Kernel};
+pub use messaging::{
+    delivery_decision, Message, NotificationChannel, NotificationClass, NotificationPreference,
+    OutboxEntry, OutboxState, SuppressionDecision, SuppressionReason,
+};
 pub use policy::TenantPolicy;
 pub use receipt::{
     verify_chain, verify_chain_jsonl, verify_tenant_export, Receipt, ReceiptDraft, ReceiptEvent,
