@@ -303,7 +303,7 @@ Searched, in mission order (estate → Drive → web/archives):
 | --- | --- | --- |
 | Estate filenames, all depths | `find -iname` for glaum/glåüm/manyhands variants | goal shell + 1 compiler-hash false positive; no ManyHands |
 | Estate contents | prior hunt 2026-11-23: ~1.2M files, ASCII `glaum` (ledger seq 17863, main ledger) | 0 hits |
-| Estate contents, diacritic forms | grep `glåüm/gläum/glaüm` over text file types, whole workspace | RUNNING at write time (session proc_8ea27f59f582); result to be appended as census-006 when it lands |
+| Estate contents, diacritic forms | grep `glåüm/gläum/glaüm` over text file types, whole workspace | COMPLETED (session proc_8ea27f59f582, 43 min): hits only inside this project (MISSION.md, this journal, sibling lanes 002/003) and the Tier A scratch copy — zero in the pre-existing estate. Closed as receipt census-006 |
 | Estate targeted dirs (city, cutecity-rebuild, cancan-broads, restored, full-send/projects, longtail) | content grep `kitchen` (mission §16 fingerprint) | only chat-corpus/vendor noise; no festival-kitchen app |
 | Ledger + memory | grep `glaum/glåüm` | only Zack's 2026-11-23 order and its hunt records |
 | Drive inventory (96,825 rows) | name-field exact/token/fuzzy × 4 spellings (local-drive-search skill) | 0 real hits |
