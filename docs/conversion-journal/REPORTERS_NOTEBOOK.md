@@ -1558,3 +1558,38 @@ re-run attempts were blocked by follow-up 20's
 in-flight harness and are recorded as no verdict).
 Journal: followup-hosted-skin.md; receipts
 f15-001…f15-003.
+
+## Follow-up — the paginated walk, priced (2026-11-24)
+
+Follow-up 18 bounded the receipts export and left
+its hosted price UNKNOWN in writing: the lock bound
+was structural, the number was nobody's. The number
+exists now. Follow-up 8's harness gained one mode —
+`--walk-limit <n>` — under which the mix's read
+slots stop taking the whole chain in one response
+and walk follow-up 18's paginated form to the head
+the pages carry, at the documented maximum page
+size of 500. Measured on the shipped path (real
+`civic serve`, real CLI provisioning, follow-up 8's
+parameters and caveats): 16,719 requests, 0 errors,
+and 2,194 walks of a chain growing under concurrent
+mutation — every walk complete, reassembling
+exactly the stream its final page's head named.
+The trade prices out as the structure said it
+would: the mutations get more of the lock
+(118–138 executed/s at 8–16 clients, against
+follow-up 8's ≈100 bare plateau), and the reader
+pays for the bound in round trips (a whole-stream
+read at 16 clients is p50 ~194–202 ms as a 2–4-page
+walk against the bare export's ~99–156 ms as one
+response). No response in the run exceeded one
+page; the chain accounting closes exactly at all
+ten (level, run) pairs. Gates on a clean export of
+HEAD + the harness patch: fmt clean, clippy clean,
+186/186 — the one clippy finding was this lane's
+own (a tuple too complex; a named struct now), and
+because the fix landed after the first full
+measurement run, the measurement was re-run with
+the final binary rather than argued equivalent.
+Journal: followup-pagination-load.md; receipts
+f20-001…f20-003.
