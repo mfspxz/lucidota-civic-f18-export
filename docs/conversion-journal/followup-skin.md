@@ -198,3 +198,20 @@ reader's projection.
 
 Receipts: fu11-001 (ADAPTER_CREATED), fu11-002
 (TEST_PASSED), fu11-003 (COMMIT_CREATED).
+
+## Correction (same day, post-commit)
+
+The docs commit (`0503cde`) also carried follow-up 6's
+notebook entry ("cross-tenant relationships: the §28
+exception"), verbatim and under its own heading. The
+mechanism differed from follow-up 9's accident: the entry
+was appended to the shared working-tree notebook *after*
+this lane's own append and before its commit, so the
+temporary index — which fenced paths, not file contents —
+took the file whole. The entry is follow-up 6's own text,
+attributed by its heading; nothing of theirs was altered.
+Their receipts (fu6-001…fu6-003, appended to the ledger
+after `0503cde`) ride this correction commit the same
+way, verbatim and self-attributed, so their record and
+this lane's now sit complete in one place. Receipt:
+fu11-004.
