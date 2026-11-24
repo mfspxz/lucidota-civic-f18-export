@@ -42,9 +42,9 @@ use crate::id::{
 use crate::identity::AuthenticatedPrincipal;
 use crate::mesh::{
     command_entity, command_expected_revision, replicable_command, translate_expected_revision,
-    AppliedOpRecord, ConflictRecord, ConflictState, ConflictWinner, ImportOutcome,
-    MeshError, NodeIdentity, OpEnvelope, OpRecord, PeerDeclaration, RecordedVerdict,
-    RejectionReason, SignedOp,
+    AppliedOpRecord, ConflictRecord, ConflictState, ConflictWinner, ImportOutcome, MeshError,
+    NodeIdentity, OpEnvelope, OpRecord, PeerDeclaration, RecordedVerdict, RejectionReason,
+    SignedOp,
 };
 use crate::messaging::{
     delivery_decision, Message, NotificationPreference, OutboxEntry, OutboxState,
@@ -4105,14 +4105,8 @@ impl<S: Repository> Kernel<S> {
                     // then resolve), which is the machinery
                     // working as designed, not a special case.
                     let mut inner = record.command.clone();
-                    match self.entity_revision(
-                        tenant_id,
-                        record.entity_kind,
-                        &record.entity_id,
-                    ) {
-                        Ok(Some(current)) => {
-                            translate_expected_revision(&mut inner, current)
-                        }
+                    match self.entity_revision(tenant_id, record.entity_kind, &record.entity_id) {
+                        Ok(Some(current)) => translate_expected_revision(&mut inner, current),
                         Ok(None) => {}
                         Err(e) => return self.unknown_store(e),
                     }
@@ -4134,9 +4128,9 @@ impl<S: Repository> Kernel<S> {
                 };
                 resolved.revision = record.revision.next();
                 let new_rev = resolved.revision.0;
-                if let Err(e) =
-                    self.store
-                        .commit_conflict(Some(*expected_revision), resolved)
+                if let Err(e) = self
+                    .store
+                    .commit_conflict(Some(*expected_revision), resolved)
                 {
                     return self.map_store_error(e, "conflict");
                 }
@@ -4144,20 +4138,17 @@ impl<S: Repository> Kernel<S> {
                 // the table's edge: the resolution is offered
                 // (PendingSync) — what the peer does with it is
                 // the next sync's business.
-                if let Ok(Some(sync)) = self.store.get_sync_record(
-                    tenant_id,
-                    record.entity_kind,
-                    &record.entity_id,
-                ) {
+                if let Ok(Some(sync)) =
+                    self.store
+                        .get_sync_record(tenant_id, record.entity_kind, &record.entity_id)
+                {
                     if sync.state == SyncState::Conflicted {
                         let moved = SyncRecord {
                             state: SyncState::PendingSync,
                             revision: sync.revision.next(),
                             ..sync.clone()
                         };
-                        let _ = self
-                            .store
-                            .commit_sync_record(Some(sync.revision), moved);
+                        let _ = self.store.commit_sync_record(Some(sync.revision), moved);
                     }
                 }
                 self.executed(
@@ -4365,12 +4356,7 @@ impl<S: Repository> Kernel<S> {
                 if record.digest == op.digest() {
                     return ImportOutcome::AlreadyRecorded(record.verdict);
                 }
-                return self.record_rejection(
-                    op,
-                    RejectionReason::OpIdCollision,
-                    now,
-                    false,
-                );
+                return self.record_rejection(op, RejectionReason::OpIdCollision, now, false);
             }
             Ok(None) => {}
             Err(e) => {
@@ -4528,10 +4514,9 @@ impl<S: Repository> Kernel<S> {
         write_registry: bool,
     ) -> ImportOutcome {
         if write_registry {
-            if let Err(e) = self.record_applied_verdict(
-                op,
-                RecordedVerdict::RejectedRemote(format!("{reason:?}")),
-            ) {
+            if let Err(e) = self
+                .record_applied_verdict(op, RecordedVerdict::RejectedRemote(format!("{reason:?}")))
+            {
                 return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")));
             }
         }
@@ -4599,10 +4584,9 @@ impl<S: Repository> Kernel<S> {
         if let Err(e) = self.store.commit_conflict(None, record) {
             return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")));
         }
-        if let Err(e) = self.record_applied_verdict(
-            op,
-            RecordedVerdict::Conflicted(conflict_id.clone()),
-        ) {
+        if let Err(e) =
+            self.record_applied_verdict(op, RecordedVerdict::Conflicted(conflict_id.clone()))
+        {
             return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")));
         }
         self.posture_after_conflict(tenant, kind, entity_id);
@@ -4626,9 +4610,7 @@ impl<S: Repository> Kernel<S> {
                 conflict: conflict_id,
                 receipt,
             },
-            Err(e) => {
-                ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
-            }
+            Err(e) => ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}"))),
         }
     }
 
@@ -4667,9 +4649,7 @@ impl<S: Repository> Kernel<S> {
                         revision: record.revision.next(),
                         ..record.clone()
                     };
-                    let _ = self
-                        .store
-                        .commit_sync_record(Some(record.revision), moved);
+                    let _ = self.store.commit_sync_record(Some(record.revision), moved);
                 }
             }
             Ok(None) => {
@@ -4702,9 +4682,7 @@ impl<S: Repository> Kernel<S> {
                         revision: record.revision.next(),
                         ..record.clone()
                     };
-                    let _ = self
-                        .store
-                        .commit_sync_record(Some(record.revision), moved);
+                    let _ = self.store.commit_sync_record(Some(record.revision), moved);
                 }
             }
             Ok(None) => {

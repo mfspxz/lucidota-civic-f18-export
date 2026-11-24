@@ -198,7 +198,7 @@ impl OpEnvelope {
     /// sha256 over the canonical bytes — the digest half of
     /// the op identity.
     pub fn digest(&self) -> String {
-        hex::encode(Sha256::digest(&self.canonical_bytes()))
+        hex::encode(Sha256::digest(self.canonical_bytes()))
     }
 
     /// The op identity: origin + chain position (+ digest,
@@ -437,7 +437,12 @@ impl ConflictRecord {
     /// Derive the record's id from the op identity and the
     /// disputed entity — the same (op, entity) pair detected
     /// twice is the same conflict.
-    pub fn derive_id(op_id: &str, tenant: &TenantId, kind: SyncEntityKind, entity_id: &str) -> ConflictId {
+    pub fn derive_id(
+        op_id: &str,
+        tenant: &TenantId,
+        kind: SyncEntityKind,
+        entity_id: &str,
+    ) -> ConflictId {
         let body = serde_json::json!({
             "op": op_id,
             "tenant": tenant,
@@ -458,7 +463,10 @@ pub enum MeshError {
     NoNodeIdentity,
     /// A peer declaration at bind disagrees with the record
     /// already held (same node + tenant, different key).
-    PeerDisagreement { node: NodeId, tenant: TenantId },
+    PeerDisagreement {
+        node: NodeId,
+        tenant: TenantId,
+    },
     StoreUnavailable(String),
 }
 
@@ -515,9 +523,7 @@ pub fn command_entity(cmd: &Command) -> Option<(SyncEntityKind, String)> {
         Command::CreateEvent { event, .. } => (K::Event, event.to_string()),
         Command::DefineSchedule { schedule, .. } => (K::Schedule, schedule.to_string()),
         Command::ReserveOccurrence { occurrence, .. } => (K::Occurrence, occurrence.to_string()),
-        Command::CancelReservation { reservation, .. } => {
-            (K::Reservation, reservation.to_string())
-        }
+        Command::CancelReservation { reservation, .. } => (K::Reservation, reservation.to_string()),
         Command::RegisterResource { resource, .. } => (K::Resource, resource.to_string()),
         Command::PostNeed { need, .. } => (K::ResourceNeed, need.to_string()),
         Command::PostOffer { offer, .. } => (K::ResourceOffer, offer.to_string()),
@@ -707,8 +713,8 @@ pub fn translate_expected_revision(cmd: &mut Command, current: Revision) {
         | Command::SetNotificationPreference {
             expected_revision, ..
         } => {
-            if expected_revision.is_some() {
-                *expected_revision = Some(current);
+            if let Some(slot) = expected_revision {
+                *slot = current;
             }
         }
         _ => {}
