@@ -1049,3 +1049,40 @@ lock) is second in line. Both are priced in the journal,
 neither is fixed there — this lane was briefed to
 measure, and a measurement that quietly becomes a
 redesign stops being evidence.
+
+## Follow-up — `civic mesh pair`: the §27 mesh surface (2026-11-24)
+
+The CLI journal's named remainder, discharged. §27's
+`civic mesh pair ...` now stands as a verb group on the
+shipped CLI: `mesh enable` provisions a deployment's node
+identity (an Ed25519 seed kept as deployment secret,
+mode 0600); `mesh offer` issues a pairing artifact — a
+self-certifying signed declaration of node, tenant,
+public key and address, carried between deployments as a
+file; `mesh pair` verifies it and records the
+PeerDeclaration through `Kernel::bind_mesh`, proven on
+record from the log alone; `mesh export` / `mesh import`
+exchange Phase 10's signed operations with validation by
+re-execution, the CLI adding no validation of its own.
+Two real `civic init` deployments pair both ways and
+exchange an operation each way in the end-to-end test —
+an invitation one direction, a place the other — each
+import Applied and receipted with its `mesh_origin`.
+Journal: followup-mesh-pair.md; receipts f9-001…f9-003;
+commit 459d3ec.
+
+Interesting:
+Pairing has no receipt, and that is the codebase being
+consistent, not the lane being lazy. Trust decisions
+about a deployment — bootstrap grants, identity
+bindings, peer declarations — are deployment records
+recorded at bind; the receipt chain is the tenant's
+domain history, and no deployment act is written into
+it. What a pairing gets instead is the invite idiom:
+provision through the one sanctioned path, then prove
+it from the log alone. And the verb that does not exist
+says as much as the six that do: there is no
+`mesh unpair`, because `PeerStore` is record-only — the
+mesh has no peer-removal concept, so the surface names
+the absence rather than inventing store semantics the
+kernel never had.

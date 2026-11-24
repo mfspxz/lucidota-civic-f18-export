@@ -17,10 +17,11 @@ use crate::id::{
     AssignmentId, ContentDocumentId, DependencyId, EventId, FileGrantId, FileReferenceId,
     FormDefinitionId, InventoryObservationId, MembershipId, MessageId, MilestoneId,
     NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId, PersonId, PlaceId,
-    ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId,
-    Revision, ScheduleId, SubmissionId, TenantId, WorkOrderId,
+    ProjectId, RelationshipId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId,
+    ResourceOfferId, Revision, ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 use crate::messaging::{NotificationChannel, NotificationClass};
+use crate::relationships::RelationshipScope;
 use crate::tenant::TenantConfiguration;
 use serde::{Deserialize, Serialize};
 
@@ -503,6 +504,38 @@ pub enum Command {
         /// revisioned entity (ST-06).
         expected_revision: Revision,
     },
+    DeclareRelationship {
+        tenant: TenantId,
+        relationship: RelationshipId,
+        /// The tenant this declaration is addressed to. The
+        /// declaration is a statement in the *declaring*
+        /// tenant's records: it asserts nothing about the peer,
+        /// confers nothing, and discloses nothing until the
+        /// peer's own matching declaration stands (§28,
+        /// follow-up 6). The peer's existence is deliberately
+        /// not checked — a declaration toward a tenant that
+        /// does not exist simply never matches, and checking
+        /// would make the command a tenant-existence oracle.
+        peer: TenantId,
+        /// What the declaring tenant offers to disclose.
+        scope: RelationshipScope,
+        /// One of the declaring tenant's own persons, named as
+        /// the relationship contact. Kernel-checked to exist in
+        /// the declaring tenant. Disclosed to the peer only
+        /// under a matched `directory` scope.
+        contact: Option<PersonId>,
+    },
+    RevokeRelationship {
+        tenant: TenantId,
+        relationship: RelationshipId,
+        /// The declaration's revision as the revoker read it.
+        /// Revocation is unilateral — it needs no peer consent
+        /// and no peer act — and takes effect for new
+        /// operations the moment it commits, because the
+        /// relationship status is derived from live records at
+        /// every read, never cached.
+        expected_revision: Revision,
+    },
 }
 
 /// The capability a command requires: `(action, object_type)`.
@@ -579,6 +612,17 @@ pub const KNOWN_ACTIONS: &[(&str, &str)] = &[
     // Phase 10: the authority to resolve a preserved mesh
     // conflict. Object type is the conflict record itself.
     ("sync.resolve", "SyncConflict"),
+    // Follow-up 6 (§28 exception): the authority to declare /
+    // revoke this tenant's own cross-tenant relationship
+    // declaration. Object type is the declaration itself.
+    ("relationship.declare", "TenantRelationship"),
+    ("relationship.revoke", "TenantRelationship"),
+    // No command requires this action: it is the read-side
+    // authority the kernel's cross-tenant addressing question
+    // checks (follow-up 6, the Phase 6 read-question pattern).
+    // It lives in the table so role definitions may carry it
+    // and tenant policy may name it.
+    ("relationship.address", "TenantRelationship"),
 ];
 
 pub fn object_type_for_action(action: &str) -> Option<&'static str> {
@@ -637,7 +681,9 @@ impl Command {
             | Command::WithdrawDocument { tenant, .. }
             | Command::QueueForSync { tenant, .. }
             | Command::WithdrawFromSync { tenant, .. }
-            | Command::ResolveConflict { tenant, .. } => tenant,
+            | Command::ResolveConflict { tenant, .. }
+            | Command::DeclareRelationship { tenant, .. }
+            | Command::RevokeRelationship { tenant, .. } => tenant,
         }
     }
 
@@ -693,6 +739,8 @@ impl Command {
             Command::QueueForSync { .. } => ("sync.queue", "SyncRecord"),
             Command::WithdrawFromSync { .. } => ("sync.withdraw", "SyncRecord"),
             Command::ResolveConflict { .. } => ("sync.resolve", "SyncConflict"),
+            Command::DeclareRelationship { .. } => ("relationship.declare", "TenantRelationship"),
+            Command::RevokeRelationship { .. } => ("relationship.revoke", "TenantRelationship"),
         };
         RequiredCapability {
             action,
@@ -1307,6 +1355,31 @@ impl Command {
             } => {
                 non_empty("tenant id", tenant.as_str())?;
                 non_empty("conflict id", conflict.as_str())?;
+            }
+            Command::DeclareRelationship {
+                tenant,
+                relationship,
+                peer,
+                contact,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("relationship id", relationship.as_str())?;
+                non_empty("peer tenant id", peer.as_str())?;
+                if peer == tenant {
+                    return Err("a tenant cannot declare a relationship with itself".to_string());
+                }
+                if let Some(contact) = contact {
+                    non_empty("contact person id", contact.as_str())?;
+                }
+            }
+            Command::RevokeRelationship {
+                tenant,
+                relationship,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("relationship id", relationship.as_str())?;
             }
         }
         Ok(())

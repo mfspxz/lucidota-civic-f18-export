@@ -21,12 +21,14 @@ use crate::id::{
     AssignmentId, ContentDocumentId, ContentRevisionId, DependencyId, EventId, FileGrantId,
     FileReferenceId, FormDefinitionId, FormRevisionId, InventoryObservationId, MembershipId,
     MessageId, MilestoneId, NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId,
-    PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId,
-    ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
+    PersonId, PlaceId, ProjectId, RelationshipId, ReservationId, ResourceCommitmentId, ResourceId,
+    ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId,
+    WorkOrderId,
 };
 use crate::identity::{IdentityBinding, Person};
 use crate::messaging::{Message, NotificationChannel, NotificationPreference, OutboxEntry};
 use crate::receipt::Receipt;
+use crate::relationships::RelationshipDeclaration;
 use crate::resources::{
     InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
 };
@@ -836,6 +838,37 @@ pub trait UsageStore {
     ) -> Result<(), StoreError>;
 }
 
+/// Cross-tenant relationship declarations (follow-up 6, §28).
+/// A declaration is a tenant-scoped entity like any other: it
+/// lives under its *declaring* tenant's boundary, every read
+/// takes the declaring tenant as context, and `locate_*`
+/// answers only which tenant holds an id. The pair view is
+/// derived by the kernel from two tenant-fenced list reads —
+/// one per side — never from a cross-tenant query: there is no
+/// method here that takes two tenants, and none that returns
+/// one tenant's declarations to a caller asking about another.
+pub trait RelationshipStore {
+    fn get_relationship(
+        &self,
+        tenant: &TenantId,
+        id: &RelationshipId,
+    ) -> Result<Option<RelationshipDeclaration>, StoreError>;
+    fn locate_relationship(&self, id: &RelationshipId) -> Result<Option<TenantId>, StoreError>;
+    /// Every declaration ever made in this tenant, revoked ones
+    /// included: the pair derivation reads this set, and the
+    /// history of what was offered and withdrawn is part of the
+    /// tenant's record.
+    fn relationships_in_tenant(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<RelationshipDeclaration>, StoreError>;
+    fn commit_relationship(
+        &mut self,
+        expected: Option<Revision>,
+        declaration: RelationshipDeclaration,
+    ) -> Result<(), StoreError>;
+}
+
 /// The full repository surface the kernel binds to. One adapter
 /// implements all of it; the traits stay narrow so a later phase
 /// can split backends per entity without touching the kernel.
@@ -876,5 +909,6 @@ pub trait Repository:
     + OpLogStore
     + ConflictStore
     + UsageStore
+    + RelationshipStore
 {
 }
