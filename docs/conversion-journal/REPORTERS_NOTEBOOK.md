@@ -1647,3 +1647,48 @@ Still open, recorded not settled: no hosted pair verb
 exists, so pairing is operator-local while revocation
 is both. Journal: followup-hosted-unpair.md;
 receipts f22-001…f22-003.
+
+## Follow-up 23 — Two deployments that keep each other current
+
+Follow-up 14 left the mesh surface waiting for someone to
+carry exports between deployments, and named the carrier
+it didn't build: a sync loop. It exists now. A deployment
+whose configuration declares mesh sync — an interval and
+peer endpoints with bearer tokens, in the same
+`config.json` that already holds its bind address and
+credentials — runs a background loop that pulls the peer's
+export and pushes its own, every cycle, through the exact
+import path follow-up 9 built. The verdicts are the
+one-shot import's because nothing else was built: the
+loop is transport and timing, no semantics. The
+declaration on record carries no address — follow-up 9
+made it a keys-and-names record on purpose — so the
+endpoint and the token live in configuration, and the
+token is one the peer itself issued for the tenant, copied
+across in the same ceremony that copies the public keys.
+A failed cycle changes nothing the next cycle cannot
+retry: the pull body is parsed whole before a single
+import runs, cursors advance only over decided
+operations, and a restart just re-offers history the
+verdict registry has already answered. Revocation stops
+the exchange typed, three ways — the local peer-state
+read, and the peer's own `RejectedRemote(PeerRevoked)`
+verdict, including the form where the refusal was already
+recorded and comes back wrapped in `AlreadyRecorded`.
+The proof runs two real serve processes exchanging both
+ways with chain accounting to the receipt, and it
+produced the build's one honest surprise: after the
+hosted unpair, the chain at the revoking peer grew by
+exactly one — the rejection receipt, Phase 10's standing
+design for refused operations. The test's first draft
+called that a leak; it was the design, and the test now
+asserts the true accounting. The gate's own story is in
+the journal: a write-layer EPERM episode waited out on
+content-verified probes, a gate process killed by SIGTERM
+and re-run to a log — 197/197, full gates, nothing owed.
+Still named unbuilt: discovery, dialing beyond the
+configured endpoints, durable cursors, and revocation
+propagation — the loop learns of a revocation at the next
+cycle or the next verdict; nothing pushes the news.
+Journal: followup-serve-sync.md; receipts
+f23-001…f23-003.
