@@ -1,0 +1,11 @@
+[package]
+name = "civic-host"
+version = "0.1.0"
+edition = "2021"
+description = "Civic OS Phase 8: hosted multi-tenant deployment — the existing kernel behind a real HTTP surface, std-only transport"
+
+[dependencies]
+civic-core = { path = "../civic-core" }
+civic-store = { path = "../civic-store" }
+serde = { workspace = true }
+serde_json = { workspace = true }
