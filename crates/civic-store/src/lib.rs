@@ -2555,7 +2555,8 @@ impl ContentDocumentStore for AppendLogStore {
             self,
             "put_content_revision",
             revision,
-            self.inner.commit_content_revision(expected, revision.clone())
+            self.inner
+                .commit_content_revision(expected, revision.clone())
         )
     }
 }

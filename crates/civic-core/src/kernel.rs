@@ -550,9 +550,7 @@ impl<S: Repository> Kernel<S> {
             let effective = match self.effective_capabilities(tenant, &principal.person_id) {
                 Ok(c) => c,
                 Err(e) => {
-                    return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
-                        "{e:?}"
-                    )))
+                    return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
                 }
             };
             let permitted = effective.iter().any(|c| {
@@ -3603,10 +3601,7 @@ impl<S: Repository> Kernel<S> {
                     document.as_str(),
                     1,
                     now,
-                    &format!(
-                        "kind={kind} author={author} sections={}",
-                        sections.len()
-                    ),
+                    &format!("kind={kind} author={author} sections={}", sections.len()),
                 )
             }
             Command::ReviseDocument {
@@ -3705,17 +3700,15 @@ impl<S: Repository> Kernel<S> {
                 // pointer at a missing body would hand readers
                 // an Unknown — refuse it here instead (the
                 // SubmitForm pinned-revision discipline).
-                match self
-                    .store
-                    .get_content_revision(tenant_id, &content_revision_id(document, *content_revision))
-                {
+                match self.store.get_content_revision(
+                    tenant_id,
+                    &content_revision_id(document, *content_revision),
+                ) {
                     Ok(Some(_)) => {}
                     Ok(None) => {
-                        return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(
-                            format!(
-                                "document {document} content revision {content_revision} missing"
-                            ),
-                        ))
+                        return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                            "document {document} content revision {content_revision} missing"
+                        )))
                     }
                     Err(e) => return self.unknown_store(e),
                 }

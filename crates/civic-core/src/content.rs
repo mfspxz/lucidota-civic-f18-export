@@ -78,7 +78,10 @@ pub fn validate_sections(sections: &[ContentSection]) -> Result<(), String> {
             return Err("section key must not be empty".to_string());
         }
         if seen.contains(&section.key.as_str()) {
-            return Err(format!("section key {} appears more than once", section.key));
+            return Err(format!(
+                "section key {} appears more than once",
+                section.key
+            ));
         }
         seen.push(section.key.as_str());
         if section.body.is_empty() {

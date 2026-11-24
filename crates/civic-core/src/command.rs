@@ -1224,11 +1224,13 @@ impl Command {
                 non_empty("document id", document.as_str())?;
                 if *content_revision == 0 {
                     return Err(
-                        "content revisions are 1-based; revision 0 does not exist".to_string(),
+                        "content revisions are 1-based; revision 0 does not exist".to_string()
                     );
                 }
             }
-            Command::WithdrawDocument { tenant, document, .. } => {
+            Command::WithdrawDocument {
+                tenant, document, ..
+            } => {
                 non_empty("tenant id", tenant.as_str())?;
                 non_empty("document id", document.as_str())?;
             }
