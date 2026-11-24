@@ -923,3 +923,63 @@ a pal can install, no skin a person can look at, one
 verifier weakness open, and the headline efficiency
 ratio unmeasurable because the source went dark before
 anyone counted it. Both halves are the result.
+
+## Postscript (2026-11-24) — HR-2a discharged
+
+The §38 entry above left the hostile-review item NOT
+PROVEN in strict form for one named reason: HR-2a, the
+tail-truncation weakness, open by decision. The
+follow-up lane has since built the expected-head
+verifier the finding specified (journal `hr2a-fix.md`,
+commit `d796c6a`, receipts `fix-001`/`fix-002`): against
+an independently supplied head, a shortened export now
+fails, and the witness asserts it. The condition the
+verdict named no longer holds. Everything else in the
+§38 entry stands as written — the pal CLI and the Cute
+City skin remain unbuilt product surface, and the
+conversion ratio remains UNKNOWN.
+
+## Follow-up — organelle-host typed-capability binding (2026-11-24)
+
+Interesting:
+The Phase 1 bad result was half stale. "Grants are capability
+strings" is true of one field and false of the payload: the
+host's grant is an HMAC-signed record carrying identity, expiry,
+audience and single-use — the typed carrier I wished for in
+Phase 1 already existed, one crate over, and nobody had read
+authority.rs end to end since. What was missing was never a
+manifest v2. It was a layer that evaluates the value-shaped
+parts of a §6 capability (scope, subject, tenant, expiry) with
+the kernel's own predicate and mints only the residual. Names
+are identifiers; values are evaluated, never encoded. That
+sentence is the whole adapter (crates/civic-organelle,
+11 tests).
+
+Interesting:
+The confinement was also already there. Single-use +
+audience-scoped grants (issue_single_use_scoped_grant) are
+exactly the shape a per-invocation residual wants: the civic
+side decides, the host's fences keep the decision from leaking
+sideways — replay denied, cross-codon presentation denied,
+both receipted on the host's own chain. The adapter's original
+code is mostly the decision; the enforcement is borrowed, and
+borrowed enforcement with receipts is the conversion thesis
+working as advertised, one phase too late for Phase 1's
+estimate but in time for the record.
+
+Bad result (the honest remainder):
+The composition point is not wired. effective_capabilities is
+private to the kernel, so the binding takes the effective set
+as an input — callers who already hold it (role definitions,
+bootstrap grants) can bind today; civic-host cannot yet gather
+it per request. That is a one-accessor integration errand, and
+it is recorded as the gap rather than widened from this lane
+while two sibling lanes have uncommitted edits in kernel.rs.
+
+Process note:
+The workspace gates are not green end-to-end on this tree —
+fmt, one clippy lint and one test all fail inside the sibling
+CLI lane's in-flight files (civic-tools), which this lane did
+not touch. The five packages this follow-up owns or neighbours
+run 125/125. Recorded because "gates green" claimed against a
+shared tree has to say whose red is showing.
