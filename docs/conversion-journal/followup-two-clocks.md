@@ -151,3 +151,17 @@ smoothed.
 Receipts: fu16-001 (DECISION_RECORDED — the pin and the fix),
 fu16-002 (TEST_PASSED), fu16-003 (COMMIT_CREATED).
 Code commit: `1f55a8c`.
+
+## Gate completion (addendum, 2026-11-24)
+
+The clean-export workspace test run whose execution was
+still pending at this journal's close has completed:
+`cargo test --workspace` on the export of HEAD `1f55a8c`
+finished with test_exit 0 — **167 passed, 0 failed** —
+alongside the already-recorded fmt clean and clippy
+--workspace --all-targets exit 0. The follow-up's gates are
+therefore green on the clean export in full, not only at
+package scope. Full output: ~/workspace/civic-fu16-gates.txt.
+Receipt fu16-004 records this; fu16-002's "pending" wording
+stands as written (append-only) and is completed by this
+addendum, not edited.
