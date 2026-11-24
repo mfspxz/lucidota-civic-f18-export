@@ -1086,3 +1086,99 @@ says as much as the six that do: there is no
 mesh has no peer-removal concept, so the surface names
 the absence rather than inventing store semantics the
 kernel never had.
+
+## Follow-up — the rendered Cute City skin (2026-11-24)
+
+§38's last product-level NOT PROVEN is discharged at the
+level a fixture proves: "there is no rendered diorama
+skin; nobody can *look* at Cute City yet" — now there is
+a skin, and the §33 slice's end state can be looked at.
+New crate civic-skin: one function from the two
+projection snapshots (CommunityView + RadioStream) to a
+static, self-contained HTML page — people, organizations
+under the pack's own nouns, projects, the board, places,
+events at readable times, published bodies, the radio
+stream, and a conflicts section that stands even when
+empty. Journal: followup-skin.md; receipts
+fu11-001…fu11-003; commit bb040aa.
+
+Interesting:
+The skin's no-authority shape is stricter than the
+projection's, and it fell out of the types rather than
+being imposed: a projection holds an immutable borrow of
+the kernel, but a renderer needs even less — the two
+snapshot values, by reference. So the crate's only
+dependency is civic-project, it never names a kernel, a
+store or a read handle, and the names it resolves (an
+event's place, a work order's project, a document's
+author) are resolved inside the snapshot, because the
+snapshot is all it is allowed to know. The fence is a
+test, not a hope: the manifest's dependency section must
+parse to exactly one crate, and the source scan forbids
+the tokens that would name a way back.
+
+Bad result (the honest remainder):
+It is a page nobody serves. civic-host has no route for
+it, and adding one is an authentication question — whose
+read is the page rendered from? — that this lane
+deliberately did not answer inside a rendering proof.
+The diorama exists; the showroom door is a hosting
+decision, still open.
+
+Process note:
+The shared tree currently carries three sibling lanes'
+uncommitted work, one of which (relationships) had
+civic-core not compiling at a neighbour's gate run. This
+lane's gates ran on a clean export of HEAD (141/141),
+and its commits went through a temporary index holding
+exactly its own paths — the Cargo.lock hunk is the single
+civic-skin package block, applied alone. The BLOG_FACTS
+claim line is appended in the working tree and
+uncommitted, because that file holds siblings' appends
+too; follow-up 9's correction commit is the record of
+what sweeping it would cost.
+
+## Follow-up — cross-tenant relationships: the §28 exception (2026-11-24)
+
+The Phase 12 open item "cross-tenant relationships —
+undesigned" is designed and built. The shape the rule's own
+text forced: a relationship is a *pair of matching
+declarations*, one per tenant, each an ordinary command
+through that tenant's own pipeline under its own
+capabilities, receipted on its own chain. Status is never
+stored — it is derived from both sides' live declarations at
+every read — which is what makes revocation unilateral and
+immediate: there is no cached "established" flag for a
+revocation to miss. And a matched pair confers no capability
+at all. It enables exactly one surface, the kernel's
+`peer_address` question: the peer's display name, and the
+contact the peer named in its own declaration when both
+sides declared the directory scope. Matched scope is the
+intersection — each side controls its own half of the
+disclosure. Journal: followup-relationships.md; receipts
+fu6-001…fu6-003.
+
+Interesting:
+The anti-enumeration discipline shaped two decisions that a
+first draft got the other way. Declaring toward a tenant
+that does not exist *executes* — checking existence would
+make the command a tenant-existence oracle, so an unmatched
+declaration is simply inert data in the declarer's own
+records. And `peer_address` checks the caller's capability
+*before* reading any relationship state, the one deliberate
+deviation from the load-first shape of the Phase 5–7
+questions: here the "entity" is another tenant's posture,
+and a capability-less principal is owed no answer shaped by
+its truth. Unrelated and nonexistent peers deny identically.
+
+Process note:
+The shared-index race took its cut again: follow-up 9's
+journals commit b1ca199 carried this lane's staged
+command/store/relationships code (byte-identical; follow-up
+9 disclosed it themselves in 0ca9cda / f9-004 before this
+lane even finalised). The remaining hunks stood in the
+index with the re-verdict lane's staging. Attribution is
+recorded in the journal; no history was rewritten by
+anyone. Gates on the assembled tree, run by this lane:
+fmt clean, clippy -D warnings clean, cargo test
+--workspace 167/167.
