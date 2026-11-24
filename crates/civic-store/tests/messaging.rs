@@ -224,6 +224,7 @@ fn send<S: Repository>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn set_pref<S: Repository>(
     kernel: &mut Kernel<S>,
     spec: &TenantSpec,
@@ -253,6 +254,7 @@ fn set_pref<S: Repository>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn queue<S: Repository>(
     kernel: &mut Kernel<S>,
     spec: &TenantSpec,
