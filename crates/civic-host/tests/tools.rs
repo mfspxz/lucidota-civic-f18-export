@@ -184,6 +184,7 @@ fn config() -> HostConfig {
             ),
         ],
         stream_kinds: BTreeMap::new(),
+        mesh_sync: None,
     }
 }
 

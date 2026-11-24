@@ -193,6 +193,7 @@ fn reference_config() -> HostConfig {
         host_routes,
         bootstrap_grants,
         stream_kinds: BTreeMap::new(),
+        mesh_sync: None,
     }
 }
 

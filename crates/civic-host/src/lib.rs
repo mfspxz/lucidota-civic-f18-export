@@ -109,10 +109,13 @@
 //! tenant, and an import body naming another tenant's
 //! operations is refused whole before the kernel is touched.
 //! A deployment bound without an identity has no mesh
-//! surface (the routes answer 404). There is no sync loop,
-//! no peer dialing, no discovery: a peer's operations arrive
-//! because someone presents them, and leave the same way —
-//! the transport moved; the exchange discipline did not.
+//! surface (the routes answer 404). As built here there was
+//! no sync loop, no peer dialing, no discovery: a peer's
+//! operations arrived because someone presented them, and
+//! left the same way — the transport moved; the exchange
+//! discipline did not. (The sync loop is follow-up 23,
+//! below; dialing beyond configured endpoints and discovery
+//! remain unbuilt.)
 //!
 //! The two openings compose (follow-up 19).
 //! `Host::start_with_organelles_and_mesh` starts a
@@ -145,6 +148,44 @@
 //! record the deployment log holds. §11 holds throughout:
 //! a deployment act beside the pipeline, not a command in
 //! it, and no tenant-chain receipt is written.
+//!
+//! The sync loop (follow-up 23) is the presentation act,
+//! automated: a deployment configured with
+//! `HostConfig::mesh_sync` runs a loop thread beside the
+//! accept loop that, on the configured interval, exchanges
+//! with each configured peer — it pulls the peer's export
+//! over follow-up 14's route and feeds every operation to
+//! this kernel's `import_op`, and pushes this deployment's
+//! export to the peer's import route — so the verdicts are
+//! the one-shot exchange's verdicts by construction, and
+//! §11's discipline is untouched: the loop is a presenter
+//! with a timer, and a presenter confers nothing. The
+//! configuration is deployment configuration like
+//! `stream_kinds` (an interval and, per peer, the node, the
+//! tenant, the endpoint to call and the bearer credential
+//! to present there — a token the peer's deployment binds
+//! to the tenant, held here the way `config.json` holds
+//! this deployment's own tokens); absent, no thread exists
+//! and presentation remains an act someone performs.
+//! A cycle that fails — peer unreachable, a torn or refused
+//! response — changes nothing the next cycle cannot safely
+//! redo: a response body is parsed whole before any
+//! operation in it is applied, and the per-peer cursors
+//! (the presenter's bookkeeping, follow-up 9's note (d),
+//! kept in memory — a restart re-offers history and import
+//! idempotence makes the re-offer safe) advance only over
+//! operations with decided verdicts. Revocation stops the
+//! loop typed, never silently: before every cycle the loop
+//! reads the peer state on record, and a peer this
+//! deployment has revoked (`PeerRevoked`) or never declared
+//! (`PeerNotDeclared`) ends its exchange with the reason
+//! printed; a peer whose import answers our operations
+//! `RejectedRemote(PeerRevoked)` has revoked us, and that
+//! ends the exchange the same way. Sync configured for a
+//! deployment that starts without a node identity refuses
+//! the start — a deployment that believes it exchanges
+//! must not silently serve as a lesser thing (F-02's shape
+//! at this boundary, again).
 //!
 //! The rendered skin (follow-up 15) is the read surface one
 //! layer further out still: `GET /t/{tenant}/skin` serves
@@ -251,6 +292,72 @@ pub struct HostConfig {
     /// A tenant absent from this map curates nothing.
     #[serde(default)]
     pub stream_kinds: BTreeMap<TenantId, Vec<String>>,
+    /// Mesh sync (follow-up 23): the standing exchange
+    /// loop's configuration — an interval and the peer
+    /// endpoints this deployment calls. Absent: no loop
+    /// thread exists, and the mesh surface is follow-up
+    /// 14's exactly (presentation is an act someone
+    /// performs). Present on a start that carries no node
+    /// identity: startup refuses (`HostError::
+    /// MeshSyncWithoutIdentity`).
+    #[serde(default)]
+    pub mesh_sync: Option<MeshSyncConfig>,
+}
+
+/// Mesh sync configuration (follow-up 23): the deployment's
+/// standing instruction to keep its configured peers
+/// exchanged without an operator carrying operations
+/// between serve processes. Deployment configuration in
+/// `HostConfig`, the `stream_kinds` standing: it names
+/// behaviour for THIS deployment and provisions nothing
+/// into any tenant's domain state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshSyncConfig {
+    /// Seconds between sync cycles. Required, and zero
+    /// refuses startup: a loop with no interval is a
+    /// configuration error, not a default waiting to be
+    /// invented.
+    pub interval_secs: u64,
+    /// The peers this deployment exchanges with. Each is
+    /// checked against the peer declarations on record
+    /// before every cycle; a peer the record does not
+    /// support ends its exchange, typed (see
+    /// `MeshSyncStop`).
+    #[serde(default)]
+    pub peers: Vec<MeshSyncPeer>,
+}
+
+/// One configured sync peer (follow-up 23). The endpoint
+/// and the credential are the operator's declaration, of
+/// the same standing as the pairing artifact's `address`
+/// (follow-up 9: declared reachability data — pairing
+/// never verified it, and the loop learns only by calling
+/// it). The token is a bearer credential the PEER
+/// deployment has bound to the tenant; the peer's mesh
+/// gate decides what presenting it allows, which is
+/// presentation only (§10) — every operation is still
+/// validated by the receiving kernel against its own
+/// state, so a token in the wrong hands buys the chance
+/// to offer operations that then face `import_op`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshSyncPeer {
+    /// The peer's node name: the declaration this
+    /// deployment holds under this name, for `tenant`,
+    /// is the one the loop checks before every cycle.
+    pub node: NodeId,
+    /// The tenant exchanged with this peer. Peer
+    /// declarations are per-tenant and the mesh routes
+    /// are the tenant's, so the pairing of node and
+    /// tenant is the configuration's atom.
+    pub tenant: TenantId,
+    /// The peer's serve base: `http://host[:port]`, no
+    /// path — the loop builds the tenant's mesh routes
+    /// under it. Plain HTTP is the only transport this
+    /// host speaks; anything else refuses startup.
+    pub url: String,
+    /// The bearer credential to present to the peer,
+    /// bound to `tenant` in the peer's deployment.
+    pub token: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,6 +387,19 @@ pub enum HostError {
     ToolBinding(String),
     /// A store operation failed during startup.
     Store(String),
+    /// Mesh sync is configured but the start carries no
+    /// node identity (follow-up 23): the loop could sign
+    /// no export and no peer could know this node, so the
+    /// deployment refuses to start rather than silently
+    /// serve without the exchange it was configured for
+    /// (F-02's shape at this boundary, again).
+    MeshSyncWithoutIdentity,
+    /// The mesh sync configuration is malformed
+    /// (follow-up 23): a zero interval, a peer endpoint
+    /// that is not a plain `http://host[:port]` base, an
+    /// empty peer token, or the same (tenant, node)
+    /// named twice. The string names the exact defect.
+    MeshSyncInvalid(String),
 }
 
 pub struct Host<S: Repository + Send + 'static> {
@@ -308,6 +428,104 @@ pub struct Host<S: Repository + Send + 'static> {
     /// configuration: the document kinds the skin route
     /// hands the radio projection for each tenant.
     stream_kinds: BTreeMap<TenantId, Vec<String>>,
+    /// The mesh sync configuration this deployment started
+    /// with (follow-up 23), if any. `serve` reads it to
+    /// spawn the loop thread; the cycle method reads the
+    /// peer entries it is handed.
+    sync: Option<MeshSyncConfig>,
+    /// Per-peer sync cursors (follow-up 23), keyed by
+    /// (tenant, node): the highest origin chain position
+    /// pulled from that peer and the highest pushed to it.
+    /// The presenter's bookkeeping (follow-up 9's note
+    /// (d)), kept in memory on purpose: the cursors are an
+    /// optimisation, never a correctness input — a restart
+    /// zeroes them, history is re-offered, and import
+    /// idempotence answers the re-offer `AlreadyRecorded`.
+    sync_cursors: Mutex<BTreeMap<(TenantId, NodeId), MeshSyncCursors>>,
+}
+
+/// One peer's sync cursors (follow-up 23): origin chain
+/// positions in the PEER's chain for `pulled` (its ops, as
+/// offered by its export) and in THIS deployment's chain
+/// for `pushed` (our ops, as offered to its import) — each
+/// cursor is a position in the chain whose export it
+/// windows, which is the chain `export_ops` reads.
+#[derive(Clone, Copy, Default)]
+struct MeshSyncCursors {
+    pulled: u64,
+    pushed: u64,
+}
+
+/// The outcome of one mesh sync cycle against one peer
+/// (follow-up 23). Verdicts are the one-shot exchange's own
+/// strings (the host's `import_verdict` projection): for a
+/// pulled op, this kernel's verdict; for a pushed op, the
+/// peer's, carried back in its import response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MeshSyncOutcome {
+    /// The cycle completed both halves (a half with no
+    /// operations to move completes empty).
+    Exchanged {
+        pushed: Vec<(String, String)>,
+        pulled: Vec<(String, String)>,
+    },
+    /// The cycle failed at a named stage — peer
+    /// unreachable, a torn or refused response, a store
+    /// failure — and changed nothing the next cycle cannot
+    /// safely redo: a response body is parsed whole before
+    /// any operation in it is applied, and cursors advanced
+    /// only over operations with decided verdicts. The
+    /// loop retries next cycle.
+    Failed { stage: &'static str, error: String },
+    /// Exchange with this peer has ended, for the typed
+    /// reason. The operations exchanged before the stop
+    /// are carried so the loop's report is complete. The
+    /// loop does not retry a stopped peer: re-pairing is
+    /// an operator ceremony whose shape includes
+    /// restarting serve (follow-up 22's rotation), and the
+    /// restarted loop re-reads the peer state on record.
+    Stopped {
+        reason: MeshSyncStop,
+        pushed: Vec<(String, String)>,
+        pulled: Vec<(String, String)>,
+    },
+}
+
+/// Why a sync peer's exchange ended (follow-up 23). The
+/// names are the kernel's own, so the loop's printed
+/// report and the verdict registry cannot drift apart in
+/// meaning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshSyncStop {
+    /// This deployment revoked the peer: follow-up 17's
+    /// revocation record stands, `get_peer` answers
+    /// nothing, and imports from the peer would refuse
+    /// `PeerRevoked` — the loop stops offering ours and
+    /// asking for theirs.
+    PeerRevoked,
+    /// No declaration for this (tenant, node) stands and
+    /// none was revoked: the configuration names a node
+    /// this deployment never paired with.
+    PeerNotDeclared,
+    /// The peer's import answered our operation
+    /// `RejectedRemote(PeerRevoked)`: the peer revoked
+    /// THIS node. Our declaration of them is untouched —
+    /// revocation is one-directional — but exchange is
+    /// two-directional or it is nothing, so the loop ends
+    /// it and says why.
+    RevokedByPeer,
+}
+
+impl MeshSyncStop {
+    /// The name the loop's report carries — the kernel's
+    /// vocabulary, verbatim.
+    fn name(self) -> &'static str {
+        match self {
+            MeshSyncStop::PeerRevoked => "PeerRevoked",
+            MeshSyncStop::PeerNotDeclared => "PeerNotDeclared",
+            MeshSyncStop::RevokedByPeer => "RejectedRemote(PeerRevoked)",
+        }
+    }
 }
 
 impl<S: Repository + Send + 'static> Host<S> {
@@ -410,6 +628,17 @@ impl<S: Repository + Send + 'static> Host<S> {
             }
         }
 
+        // Mesh sync configuration is deployment configuration
+        // and is validated as shape here, with the rest of
+        // the configuration's shape (follow-up 23): a loop
+        // that cannot run as configured refuses the start,
+        // never a degraded serve. Whether the start carries
+        // the identity the loop needs is decided at the
+        // kernel bind, where the identity is in hand.
+        if let Some(sync) = &config.mesh_sync {
+            validate_mesh_sync(sync)?;
+        }
+
         // Adapter provisioning: this deployment's identity
         // bindings enter the store before the kernel binds,
         // exactly as bootstrap grants enter at bind. A binding
@@ -470,6 +699,9 @@ impl<S: Repository + Send + 'static> Host<S> {
         // pairing two writers. Without an identity this is
         // the ordinary `Kernel::bind`, byte for byte.
         let mesh_enabled = mesh.is_some();
+        if config.mesh_sync.is_some() && !mesh_enabled {
+            return Err(HostError::MeshSyncWithoutIdentity);
+        }
         let kernel = match mesh {
             Some(node) => Kernel::bind_mesh(store, config.bootstrap_grants, Some(node), Vec::new()),
             None => Kernel::bind(store, config.bootstrap_grants),
@@ -499,6 +731,8 @@ impl<S: Repository + Send + 'static> Host<S> {
             tools,
             mesh: mesh_enabled,
             stream_kinds: config.stream_kinds,
+            sync: config.mesh_sync,
+            sync_cursors: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -1097,6 +1331,348 @@ impl<S: Repository + Send + 'static> Host<S> {
         }
     }
 
+    /// One mesh sync cycle against one configured peer
+    /// (follow-up 23): the one-shot exchange of follow-ups
+    /// 9 and 14, performed by the loop instead of a person.
+    ///
+    /// The order of the cycle is the order of its proofs.
+    /// First, the peer state on record — read under the
+    /// kernel lock, before any network act: no declaration
+    /// in force ends the exchange typed (`PeerRevoked`
+    /// when follow-up 17's record stands, `PeerNotDeclared`
+    /// when none ever did), because a loop that kept
+    /// offering operations to a revoked peer would be
+    /// presenting what its own kernel already refuses.
+    /// Then the pull: the peer's export is fetched whole
+    /// and parsed whole before any operation in it is
+    /// applied — a torn body applies nothing — and each
+    /// operation is fed to `Kernel::import_op`, whose
+    /// verdicts (follow-up 7's re-verdict semantics
+    /// included) are therefore this cycle's verdicts by
+    /// construction. Then the push: this deployment's
+    /// export is offered to the peer's import route, and
+    /// the peer's verdicts come back as data; one of them
+    /// naming `RejectedRemote(PeerRevoked)` means the peer
+    /// revoked THIS node, and the exchange ends typed.
+    ///
+    /// The cursors advance only over operations with
+    /// decided verdicts: an `Unknown` import outcome stops
+    /// the pull's advance at that operation (the decided
+    /// ones before it stand, as they do in the one-shot
+    /// import; the next cycle re-offers from the cursor
+    /// and idempotence answers the re-offer), and a push
+    /// whose response is not a complete outcomes list
+    /// advances nothing. No network act happens under the
+    /// kernel lock (follow-up 12's shape): the lock's
+    /// tenants are the peer-state read, the imports, and
+    /// the export snapshot — never a socket.
+    pub fn mesh_sync_cycle(&self, peer: &MeshSyncPeer, now: i64) -> MeshSyncOutcome {
+        let authority = match parse_peer_base(&peer.url) {
+            Ok(a) => a,
+            Err(e) => {
+                return MeshSyncOutcome::Failed {
+                    stage: "peer endpoint",
+                    error: e,
+                }
+            }
+        };
+        // 1. The peer state on record decides whether
+        //    exchange stands at all.
+        {
+            let kernel = self.kernel.lock().expect("kernel lock");
+            match kernel.store().get_peer(&peer.tenant, &peer.node) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return match kernel.store().get_peer_revocation(&peer.tenant, &peer.node) {
+                        Ok(Some(_)) => MeshSyncOutcome::Stopped {
+                            reason: MeshSyncStop::PeerRevoked,
+                            pushed: Vec::new(),
+                            pulled: Vec::new(),
+                        },
+                        Ok(None) => MeshSyncOutcome::Stopped {
+                            reason: MeshSyncStop::PeerNotDeclared,
+                            pushed: Vec::new(),
+                            pulled: Vec::new(),
+                        },
+                        Err(e) => MeshSyncOutcome::Failed {
+                            stage: "peer state",
+                            error: format!("{e:?}"),
+                        },
+                    };
+                }
+                Err(e) => {
+                    return MeshSyncOutcome::Failed {
+                        stage: "peer state",
+                        error: format!("{e:?}"),
+                    }
+                }
+            }
+        }
+        let (mut pulled_cursor, mut pushed_cursor) = {
+            let cursors = self.sync_cursors.lock().expect("sync cursors lock");
+            let c = cursors
+                .get(&(peer.tenant.clone(), peer.node.clone()))
+                .copied()
+                .unwrap_or_default();
+            (c.pulled, c.pushed)
+        };
+
+        // 2. Pull: fetch the peer's export whole, parse it
+        //    whole, then import operation by operation.
+        let mut pulled: Vec<(String, String)> = Vec::new();
+        let pull_req = HttpRequest {
+            method: "GET".to_string(),
+            path: format!("/t/{}/mesh/export?after={pulled_cursor}", peer.tenant),
+            headers: vec![(
+                "Authorization".to_string(),
+                format!("Bearer {}", peer.token),
+            )],
+            body: Vec::new(),
+        };
+        let pull_resp = match http::exchange(&authority, &pull_req) {
+            Ok(r) => r,
+            Err(e) => {
+                return MeshSyncOutcome::Failed {
+                    stage: "pull",
+                    error: e.to_string(),
+                }
+            }
+        };
+        if pull_resp.status != 200 {
+            return MeshSyncOutcome::Failed {
+                stage: "pull",
+                error: format!(
+                    "peer answered {}: {}",
+                    pull_resp.status,
+                    String::from_utf8_lossy(&pull_resp.body)
+                ),
+            };
+        }
+        let ops: Vec<SignedOp> = match serde_json::from_slice(&pull_resp.body) {
+            Ok(o) => o,
+            Err(e) => {
+                return MeshSyncOutcome::Failed {
+                    stage: "pull",
+                    error: format!("export body is not a signed-operation list: {e}"),
+                }
+            }
+        };
+        {
+            let mut kernel = self.kernel.lock().expect("kernel lock");
+            for op in &ops {
+                let outcome = kernel.import_op(op, now);
+                let verdict = import_verdict(&outcome);
+                if matches!(outcome, ImportOutcome::Unknown(_)) {
+                    self.store_sync_cursors(peer, pulled_cursor, pushed_cursor);
+                    return MeshSyncOutcome::Failed {
+                        stage: "pull import",
+                        error: format!("import of {} decided nothing: {verdict}", op.op_id()),
+                    };
+                }
+                pulled.push((op.op_id(), verdict));
+                if op.envelope.origin == peer.node && op.envelope.origin_seq > pulled_cursor {
+                    pulled_cursor = op.envelope.origin_seq;
+                }
+            }
+        }
+
+        // 3. Push: offer this deployment's export to the
+        //    peer's import route; its verdicts are data.
+        let mut pushed: Vec<(String, String)> = Vec::new();
+        let own_ops = {
+            let kernel = self.kernel.lock().expect("kernel lock");
+            match kernel.export_ops(&peer.tenant, pushed_cursor) {
+                Ok(o) => o,
+                Err(e) => {
+                    self.store_sync_cursors(peer, pulled_cursor, pushed_cursor);
+                    return MeshSyncOutcome::Failed {
+                        stage: "push export",
+                        error: format!("{e:?}"),
+                    };
+                }
+            }
+        };
+        if !own_ops.is_empty() {
+            let body = match serde_json::to_vec(&own_ops) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.store_sync_cursors(peer, pulled_cursor, pushed_cursor);
+                    return MeshSyncOutcome::Failed {
+                        stage: "push",
+                        error: format!("export does not serialise: {e}"),
+                    };
+                }
+            };
+            let push_req = HttpRequest {
+                method: "POST".to_string(),
+                path: format!("/t/{}/mesh/import", peer.tenant),
+                headers: vec![(
+                    "Authorization".to_string(),
+                    format!("Bearer {}", peer.token),
+                )],
+                body,
+            };
+            let push_resp = match http::exchange(&authority, &push_req) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.store_sync_cursors(peer, pulled_cursor, pushed_cursor);
+                    return MeshSyncOutcome::Failed {
+                        stage: "push",
+                        error: e.to_string(),
+                    };
+                }
+            };
+            if push_resp.status != 200 {
+                self.store_sync_cursors(peer, pulled_cursor, pushed_cursor);
+                return MeshSyncOutcome::Failed {
+                    stage: "push",
+                    error: format!(
+                        "peer answered {}: {}",
+                        push_resp.status,
+                        String::from_utf8_lossy(&push_resp.body)
+                    ),
+                };
+            }
+            let parsed: ImportOutcomes = match serde_json::from_slice(&push_resp.body) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.store_sync_cursors(peer, pulled_cursor, pushed_cursor);
+                    return MeshSyncOutcome::Failed {
+                        stage: "push",
+                        error: format!("import response is not an outcomes list: {e}"),
+                    };
+                }
+            };
+            if parsed.outcomes.len() != own_ops.len() {
+                self.store_sync_cursors(peer, pulled_cursor, pushed_cursor);
+                return MeshSyncOutcome::Failed {
+                    stage: "push",
+                    error: format!(
+                        "import response carries {} outcomes for {} operations (torn response)",
+                        parsed.outcomes.len(),
+                        own_ops.len()
+                    ),
+                };
+            }
+            let mut revoked_by_peer = false;
+            for (op, outcome) in own_ops.iter().zip(parsed.outcomes.iter()) {
+                if outcome.op_id != op.op_id() {
+                    self.store_sync_cursors(peer, pulled_cursor, pushed_cursor);
+                    return MeshSyncOutcome::Failed {
+                        stage: "push",
+                        error: format!(
+                            "import response names {} where {} was offered (torn response)",
+                            outcome.op_id,
+                            op.op_id()
+                        ),
+                    };
+                }
+                // The peer revoked this node. The verdict
+                // names it in either of its forms — a fresh
+                // `RejectedRemote(PeerRevoked)`, or
+                // `AlreadyRecorded(...)` wrapping that same
+                // recorded verdict when the peer's own loop
+                // pulled the operation first and its refusal
+                // is already the record. No other verdict
+                // string carries the word.
+                if outcome.verdict.contains("PeerRevoked") {
+                    revoked_by_peer = true;
+                }
+                pushed.push((outcome.op_id.clone(), outcome.verdict.clone()));
+                if op.envelope.origin_seq > pushed_cursor {
+                    pushed_cursor = op.envelope.origin_seq;
+                }
+            }
+            self.store_sync_cursors(peer, pulled_cursor, pushed_cursor);
+            if revoked_by_peer {
+                return MeshSyncOutcome::Stopped {
+                    reason: MeshSyncStop::RevokedByPeer,
+                    pushed,
+                    pulled,
+                };
+            }
+        } else {
+            self.store_sync_cursors(peer, pulled_cursor, pushed_cursor);
+        }
+        MeshSyncOutcome::Exchanged { pushed, pulled }
+    }
+
+    /// Record one peer's cursors after a cycle (or the
+    /// decided prefix of a failed one).
+    fn store_sync_cursors(&self, peer: &MeshSyncPeer, pulled: u64, pushed: u64) {
+        let mut cursors = self.sync_cursors.lock().expect("sync cursors lock");
+        cursors.insert(
+            (peer.tenant.clone(), peer.node.clone()),
+            MeshSyncCursors { pulled, pushed },
+        );
+    }
+
+    /// The sync loop thread's body (follow-up 23): cycle
+    /// every configured peer on the configured interval,
+    /// print what the loop did — a moved operation, a
+    /// failed cycle, an ended exchange are all operator
+    /// facts, and an ended exchange is never silent — and
+    /// drop stopped peers until none remain. The accept
+    /// loop is untouched by the loop's whole life: a dead
+    /// loop thread leaves a serving deployment whose mesh
+    /// surface is follow-up 14's, and the printed record
+    /// says the loop is gone.
+    fn run_mesh_sync(self: Arc<Self>, sync: MeshSyncConfig) {
+        let mut active = sync.peers.clone();
+        loop {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let mut still_active = Vec::new();
+            for peer in &active {
+                match self.mesh_sync_cycle(peer, now) {
+                    MeshSyncOutcome::Exchanged { pushed, pulled } => {
+                        if !pushed.is_empty() || !pulled.is_empty() {
+                            println!(
+                                "mesh sync: peer {} (tenant {}): pushed {} op(s), pulled {} op(s)",
+                                peer.node,
+                                peer.tenant,
+                                pushed.len(),
+                                pulled.len()
+                            );
+                        }
+                        still_active.push(peer.clone());
+                    }
+                    MeshSyncOutcome::Failed { stage, error } => {
+                        println!(
+                            "mesh sync: peer {} (tenant {}): cycle failed at {stage}: {error} \
+                             — will retry next cycle",
+                            peer.node, peer.tenant
+                        );
+                        still_active.push(peer.clone());
+                    }
+                    MeshSyncOutcome::Stopped {
+                        reason,
+                        pushed,
+                        pulled,
+                    } => {
+                        println!(
+                            "mesh sync: peer {} (tenant {}): exchange stopped — {} \
+                             ({} op(s) pushed, {} op(s) pulled before the stop)",
+                            peer.node,
+                            peer.tenant,
+                            reason.name(),
+                            pushed.len(),
+                            pulled.len()
+                        );
+                    }
+                }
+            }
+            active = still_active;
+            if active.is_empty() {
+                println!("mesh sync: no configured peers remain; the loop has ended");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(sync.interval_secs));
+        }
+    }
+
     fn handle_content(
         &self,
         path_tenant: Option<&str>,
@@ -1239,6 +1815,25 @@ impl<S: Repository + Send + 'static> Host<S> {
     /// multi-kernel service is Phase 10's question, stated
     /// here rather than implied otherwise.
     pub fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+        // Mesh sync (follow-up 23): a configured loop runs
+        // beside the accept loop, on its own thread, for
+        // the process's life or until every configured
+        // peer's exchange has ended typed. The accept loop
+        // neither knows nor cares which: a deployment whose
+        // loop has ended serves exactly what it served
+        // before the loop existed, and the loop's printed
+        // record says it ended.
+        if let Some(sync) = self.sync.clone() {
+            if !sync.peers.is_empty() {
+                println!(
+                    "mesh sync: loop started (interval {}s, {} peer(s))",
+                    sync.interval_secs,
+                    sync.peers.len()
+                );
+                let host = Arc::clone(&self);
+                std::thread::spawn(move || host.run_mesh_sync(sync));
+            }
+        }
         for stream in listener.incoming() {
             let stream = match stream {
                 Ok(s) => s,
@@ -1304,6 +1899,24 @@ impl Host<AppendLogStore> {
 #[derive(Deserialize)]
 struct UnpairRequest {
     node: String,
+}
+
+/// The wire shape of the mesh import route's answer
+/// (follow-up 14), read by the sync loop (follow-up 23):
+/// one outcome per offered operation, in offer order —
+/// the loop checks the correspondence strictly, because
+/// a response that names different operations than the
+/// ones offered is a torn response, and a torn response
+/// advances no cursor.
+#[derive(Deserialize)]
+struct ImportOutcomes {
+    outcomes: Vec<ImportOutcomeEntry>,
+}
+
+#[derive(Deserialize)]
+struct ImportOutcomeEntry {
+    op_id: String,
+    verdict: String,
 }
 
 /// The wire shape of one tool invocation: the organelle's
@@ -1438,6 +2051,61 @@ fn query_after(query: &str) -> Result<u64, String> {
 /// projection of its own; this is the transport's, and it
 /// summarises nothing away — each variant's payload rides
 /// in the string the same way it rides in the CLI's output.
+/// Validate mesh sync configuration as shape
+/// (follow-up 23), in `start_impl`'s configuration-shape
+/// position: every defect refuses the start typed, before
+/// any provisioning — a loop that cannot run as configured
+/// is a configuration error, not a runtime surprise.
+fn validate_mesh_sync(sync: &MeshSyncConfig) -> Result<(), HostError> {
+    if sync.interval_secs == 0 {
+        return Err(HostError::MeshSyncInvalid(
+            "interval_secs must be non-zero".to_string(),
+        ));
+    }
+    for (i, peer) in sync.peers.iter().enumerate() {
+        if peer.token.is_empty() {
+            return Err(HostError::MeshSyncInvalid(format!(
+                "peer {} (tenant {}) carries an empty token",
+                peer.node, peer.tenant
+            )));
+        }
+        parse_peer_base(&peer.url).map_err(HostError::MeshSyncInvalid)?;
+        if sync.peers[..i]
+            .iter()
+            .any(|p| p.tenant == peer.tenant && p.node == peer.node)
+        {
+            return Err(HostError::MeshSyncInvalid(format!(
+                "peer {} (tenant {}) is configured twice",
+                peer.node, peer.tenant
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A sync peer's endpoint as a `host:port` authority:
+/// a plain `http://host[:port]` base, an optional single
+/// trailing slash, no path — the loop builds the tenant's
+/// mesh routes under the base, so a base that already
+/// carries a path would put the routes somewhere the
+/// peer does not serve them. Anything else is refused
+/// with the defect named.
+fn parse_peer_base(url: &str) -> Result<String, String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("peer url {url:?} is not an http:// base"))?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.contains('/') || authority.chars().any(char::is_whitespace)
+    {
+        return Err(format!("peer url {url:?} does not name a host[:port] base"));
+    }
+    if let Some((_, port)) = authority.rsplit_once(':') {
+        port.parse::<u16>()
+            .map_err(|_| format!("peer url {url:?} carries an invalid port"))?;
+    }
+    Ok(authority.to_string())
+}
+
 fn import_verdict(outcome: &ImportOutcome) -> String {
     match outcome {
         ImportOutcome::Applied(_) => "Applied".to_string(),

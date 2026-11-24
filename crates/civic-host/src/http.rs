@@ -184,3 +184,101 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<HttpRequest>> {
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
+
+/// Parse one HTTP response from raw bytes — the mirror of
+/// `read_request`, for the client half below. The body is
+/// everything after the header terminator; when the response
+/// carries a `Content-Length`, a shorter body is an error
+/// (a torn response is not a shorter response — the caller
+/// must be able to tell "the peer answered less" from "the
+/// answer was cut"), and a longer one is truncated to it.
+pub fn parse_response(raw: &[u8]) -> io::Result<HttpResponse> {
+    let split = find(raw, b"\r\n\r\n")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "response has no headers"))?
+        + 4;
+    let head = std::str::from_utf8(&raw[..split])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "response head not utf-8"))?;
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "response has no status"))?;
+    let mut content_type = String::new();
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name.eq_ignore_ascii_case("content-type") {
+            content_type = value.to_string();
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.parse().ok();
+        }
+    }
+    let mut body = raw[split..].to_vec();
+    if let Some(len) = content_length {
+        if body.len() < len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "response body shorter than its Content-Length (torn response)",
+            ));
+        }
+        body.truncate(len);
+    }
+    Ok(HttpResponse {
+        status,
+        content_type,
+        body,
+    })
+}
+
+/// Send one request to `addr` (a `host:port` authority) and
+/// read the whole response — the client half of this
+/// transport (follow-up 23's sync loop is the first caller;
+/// the module's discipline is unchanged: this moves bytes
+/// and interprets nothing). One connection, `Connection:
+/// close`, the request's own headers carried except the
+/// framing ones this function owns. Connect, read and write
+/// waits are all timeout-bounded, so an unreachable or
+/// silent peer is an `Err`, never a hang.
+pub fn exchange(addr: &str, req: &HttpRequest) -> io::Result<HttpResponse> {
+    use std::io::Write as _;
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+    let sock = addr
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "peer address resolves empty"))?;
+    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(10))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut out = format!(
+        "{} {} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        req.method,
+        req.path,
+        req.body.len()
+    )
+    .into_bytes();
+    for (name, value) in &req.headers {
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(&req.body);
+    stream.write_all(&out)?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    parse_response(&raw)
+}

@@ -407,6 +407,7 @@ fn cmd_init(args: InitArgs) -> Result<(), String> {
         host_routes: BTreeMap::new(),
         bootstrap_grants: vec![operator_grant(&tenant)],
         stream_kinds: BTreeMap::new(),
+        mesh_sync: None,
     };
     let meta = DeploymentMeta {
         version: 1,
