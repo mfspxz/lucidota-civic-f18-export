@@ -252,3 +252,17 @@ unmeasured; (7) tenant deletion/archival semantics.
 Every one of these was named by the phase that created
 it; none was discovered by this review to be worse than
 its naming.
+
+---
+
+## Addendum (post-Phase 12, 2026-11-24): HR-2a RESOLVED
+
+The top open item above is closed by the follow-up lane:
+expected-head verification (`ChainHead`,
+`verify_chain_against_head`, `verify_chain_jsonl_against_head`,
+`Kernel::chain_head`, commit `d796c6a`). A tail-truncated
+export now FAILS against an independently supplied head;
+the witness test asserts the new behaviour. Full record:
+`hr2a-fix.md`; conversion receipts `fix-001`, `fix-002`.
+The HR-2a row in the table above stands as the Phase 12
+record — it was true when written.

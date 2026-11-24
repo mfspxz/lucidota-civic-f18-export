@@ -17,6 +17,14 @@ in this register are PROVEN; the register's open surface is
 no longer a source fault but the hostile review's HR-2a
 (receipt-export tail truncation), which is not a source
 fault and lives in `phase-12-review.md`.
+**Post-Phase 12 update (2026-11-24): HR-2a is RESOLVED** —
+the expected-head verifier (`ChainHead`,
+`verify_chain_against_head`; commit `d796c6a`, journal
+`hr2a-fix.md`, receipts `fix-001`/`fix-002`) makes a
+tail-truncated export fail against an independently
+supplied head. The register's open surface is now empty;
+remaining open items are product and mesh questions, not
+verifier weaknesses.
 **Phase 8 update (2026-11-24): ST-01, ST-02, ST-09 each gained
 a PHASE 8 EVIDENCE block** — the invariants, already PROVEN at
 kernel level, are now also proven at the hosted deployment
