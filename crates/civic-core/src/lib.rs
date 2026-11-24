@@ -65,8 +65,8 @@ pub use mesh::{
     command_entity, command_expected_revision, replicable_command, translate_expected_revision,
     AppliedOpRecord, ConflictId, ConflictRecord, ConflictState, ConflictWinner, EffectiveVerdict,
     ImportOutcome, MeshError, NodeId, NodeIdentity, OpEnvelope, OpRecord, PeerDeclaration,
-    ReVerdict, ReVerdictError, ReVerdictId, ReVerdictRecord, RecordedVerdict, RejectionReason,
-    SignedOp,
+    PeerRevocation, ReVerdict, ReVerdictError, ReVerdictId, ReVerdictRecord, RecordedVerdict,
+    RejectionReason, SignedOp,
 };
 pub use messaging::{
     delivery_decision, Message, NotificationChannel, NotificationClass, NotificationPreference,

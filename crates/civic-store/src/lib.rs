@@ -35,7 +35,8 @@ use civic_core::id::{
 };
 use civic_core::identity::{IdentityBinding, Person};
 use civic_core::mesh::{
-    AppliedOpRecord, ConflictId, ConflictRecord, NodeId, OpRecord, PeerDeclaration, ReVerdictRecord,
+    AppliedOpRecord, ConflictId, ConflictRecord, NodeId, OpRecord, PeerDeclaration, PeerRevocation,
+    ReVerdictRecord,
 };
 use civic_core::messaging::{Message, NotificationChannel, NotificationPreference, OutboxEntry};
 use civic_core::receipt::{ExportHead, Receipt, ReceiptPage};
@@ -130,8 +131,16 @@ pub struct MemoryStore {
     /// been moved by a command.
     sync_records: BTreeMap<(String, String, String), SyncRecord>,
     /// Mesh peer declarations keyed by (tenant, node) — Phase
-    /// 10. Deployment records, written at kernel bind.
+    /// 10. Deployment records, written at kernel bind. Holds
+    /// only declarations IN FORCE: a revocation removes its
+    /// declaration from this map (the declaration itself
+    /// survives in the append log's history).
     peers: BTreeMap<(String, String), PeerDeclaration>,
+    /// Peer revocations in record order — follow-up 17.
+    /// Append-only, like the conflicts map: a revocation is
+    /// never deleted, and a re-pairing after it is a new
+    /// declaration record, not an edit to this list.
+    peer_revocations: Vec<PeerRevocation>,
     /// The op outbox: executed replicable commands keyed by
     /// (tenant, receipt chain position) — Phase 10.
     op_records: BTreeMap<(String, u64), OpRecord>,
@@ -283,6 +292,7 @@ impl MemoryStore {
             "content_revisions": self.content_revisions.values().collect::<Vec<_>>(),
             "sync_records": self.sync_records.values().collect::<Vec<_>>(),
             "peers": self.peers.values().collect::<Vec<_>>(),
+            "peer_revocations": self.peer_revocations,
             "op_records": self.op_records.values().collect::<Vec<_>>(),
             "applied_ops": self.applied_ops.values().collect::<Vec<_>>(),
             "conflicts": self.conflicts.values().collect::<Vec<_>>(),
@@ -1564,6 +1574,45 @@ impl PeerStore for MemoryStore {
             .cloned()
             .collect())
     }
+    fn record_peer_revocation(&mut self, revocation: PeerRevocation) -> Result<(), StoreError> {
+        let k = (revocation.tenant.0.clone(), revocation.node.0.clone());
+        match self.peers.get(&k) {
+            Some(existing) if existing.public_key == revocation.public_key => {
+                self.peers.remove(&k);
+                self.peer_revocations.push(revocation);
+                Ok(())
+            }
+            _ => Err(StoreError::AlreadyExists {
+                entity: format!(
+                    "peer revocation for {} in tenant {}: no declaration in force names key {}",
+                    revocation.node, revocation.tenant, revocation.public_key
+                ),
+            }),
+        }
+    }
+    fn get_peer_revocation(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<PeerRevocation>, StoreError> {
+        Ok(self
+            .peer_revocations
+            .iter()
+            .rev()
+            .find(|r| &r.tenant == tenant && &r.node == node)
+            .cloned())
+    }
+    fn peer_revocations_in_tenant(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<PeerRevocation>, StoreError> {
+        Ok(self
+            .peer_revocations
+            .iter()
+            .filter(|r| &r.tenant == tenant)
+            .cloned()
+            .collect())
+    }
 }
 
 impl OpLogStore for MemoryStore {
@@ -2047,6 +2096,10 @@ fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
         "put_peer" => {
             let p: PeerDeclaration = entity_from(entity)?;
             inner.record_peer(p)
+        }
+        "revoke_peer" => {
+            let r: PeerRevocation = entity_from(entity)?;
+            inner.record_peer_revocation(r)
         }
         "put_op" => {
             let o: OpRecord = entity_from(entity)?;
@@ -3058,6 +3111,31 @@ impl PeerStore for AppendLogStore {
     }
     fn peers_in_tenant(&self, tenant: &TenantId) -> Result<Vec<PeerDeclaration>, StoreError> {
         self.inner.peers_in_tenant(tenant)
+    }
+    fn record_peer_revocation(&mut self, revocation: PeerRevocation) -> Result<(), StoreError> {
+        // Logged on success only: a refused revocation (no
+        // matching declaration in force) leaves no line —
+        // the log records acts that happened, and the typed
+        // refusal is the record of the ones that did not.
+        delegate!(
+            self,
+            "revoke_peer",
+            revocation,
+            self.inner.record_peer_revocation(revocation.clone())
+        )
+    }
+    fn get_peer_revocation(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<PeerRevocation>, StoreError> {
+        self.inner.get_peer_revocation(tenant, node)
+    }
+    fn peer_revocations_in_tenant(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<PeerRevocation>, StoreError> {
+        self.inner.peer_revocations_in_tenant(tenant)
     }
 }
 

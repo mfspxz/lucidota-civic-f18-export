@@ -43,8 +43,9 @@ use crate::identity::AuthenticatedPrincipal;
 use crate::mesh::{
     command_entity, command_expected_revision, replicable_command, translate_expected_revision,
     AppliedOpRecord, ConflictId, ConflictRecord, ConflictState, ConflictWinner, EffectiveVerdict,
-    ImportOutcome, MeshError, NodeIdentity, OpEnvelope, OpRecord, PeerDeclaration, ReVerdict,
-    ReVerdictError, ReVerdictRecord, RecordedVerdict, RejectionReason, SignedOp,
+    ImportOutcome, MeshError, NodeId, NodeIdentity, OpEnvelope, OpRecord, PeerDeclaration,
+    PeerRevocation, ReVerdict, ReVerdictError, ReVerdictRecord, RecordedVerdict, RejectionReason,
+    SignedOp,
 };
 use crate::messaging::{
     delivery_decision, Message, NotificationPreference, OutboxEntry, OutboxState,
@@ -191,6 +192,74 @@ impl<S: Repository> Kernel<S> {
             }
         }
         Ok(kernel)
+    }
+
+    /// Revoke one peer declaration (follow-up 17): the
+    /// ceremony Phase 10 named missing — declarations were
+    /// bind-time and agree-or-refuse, with no way to retire
+    /// one short of removing the deployment. Revocation is
+    /// a deployment act of the same class as the declaration
+    /// it retires: a store record written by this method,
+    /// the deployment-side counterpart of `bind_mesh`'s
+    /// provisioning — NOT a tenant-chain receipt, because
+    /// the receipt chain is the tenant's domain history and
+    /// no deployment act is written into it (the mapping
+    /// follow-up 9 established for pairing itself).
+    ///
+    /// The revocation names the declaration in force
+    /// exactly (node, tenant, key) and ends its force: from
+    /// the next read, `get_peer` answers nothing for the
+    /// pair, imports from the origin refuse as
+    /// `PeerRevoked`, and `peers_in_tenant` no longer lists
+    /// it — which is the list every exchange surface reads,
+    /// so the peer also stops being an export's addressee
+    /// wherever a surface addresses exports. Nothing already
+    /// decided is touched: recorded verdicts, conflicts and
+    /// receipts stand exactly as recorded (idempotence is
+    /// import's step 1, before the peer check, by design).
+    /// The declaration itself stays in the record, retired
+    /// by a later record — never edited, never deleted.
+    ///
+    /// Refusals are typed: a (tenant, node) with no peer
+    /// record at all is `PeerNotDeclared`; one whose
+    /// declaration already stands revoked is
+    /// `PeerAlreadyRevoked` — the ceremony is not
+    /// idempotent, because a second revocation record would
+    /// claim a second act that did not happen. Re-pairing
+    /// after revocation is the ordinary declaration path
+    /// (`bind_mesh` / `civic mesh pair`): revoke, then pair
+    /// with the new key, is key rotation.
+    pub fn revoke_peer(
+        &mut self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<PeerRevocation, MeshError> {
+        let declared = self
+            .store
+            .get_peer(tenant, node)
+            .map_err(|e| MeshError::StoreUnavailable(format!("{e:?}")))?;
+        let Some(declared) = declared else {
+            return match self.store.get_peer_revocation(tenant, node) {
+                Ok(Some(_)) => Err(MeshError::PeerAlreadyRevoked {
+                    node: node.clone(),
+                    tenant: tenant.clone(),
+                }),
+                Ok(None) => Err(MeshError::PeerNotDeclared {
+                    node: node.clone(),
+                    tenant: tenant.clone(),
+                }),
+                Err(e) => Err(MeshError::StoreUnavailable(format!("{e:?}"))),
+            };
+        };
+        let revocation = PeerRevocation {
+            node: declared.node.clone(),
+            tenant: declared.tenant.clone(),
+            public_key: declared.public_key.clone(),
+        };
+        self.store
+            .record_peer_revocation(revocation.clone())
+            .map_err(|e| MeshError::StoreUnavailable(format!("{e:?}")))?;
+        Ok(revocation)
     }
 
     /// Provision (or re-provision) a usage budget for one
@@ -4942,11 +5011,25 @@ impl<S: Repository> Kernel<S> {
                 return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
             }
         }
-        // 3. Origin authority.
+        // 3. Origin authority. No declaration in force ends
+        // the question, but the reason names which absence it
+        // is: never declared (`UndeclaredPeer`) or declared
+        // and revoked (`PeerRevoked`, follow-up 17) — the
+        // verdict registry records that trust was withdrawn,
+        // not that it never existed.
         let peer = match self.store.get_peer(&tenant, &env.origin) {
             Ok(Some(p)) => p,
             Ok(None) => {
-                return self.record_rejection(op, RejectionReason::UndeclaredPeer, now, true)
+                let reason = match self.store.get_peer_revocation(&tenant, &env.origin) {
+                    Ok(Some(_)) => RejectionReason::PeerRevoked,
+                    Ok(None) => RejectionReason::UndeclaredPeer,
+                    Err(e) => {
+                        return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                            "{e:?}"
+                        )))
+                    }
+                };
+                return self.record_rejection(op, reason, now, true);
             }
             Err(e) => {
                 return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))

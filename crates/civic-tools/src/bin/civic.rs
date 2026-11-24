@@ -72,10 +72,17 @@
 //!   / `mesh import` exchange signed operations as files,
 //!   validated by `Kernel::import_op`'s independent
 //!   re-execution, exactly as Phase 10 specifies; `mesh
-//!   peers` lists the declarations on record. There is no
-//!   `mesh unpair`: the mesh has no peer-removal concept
-//!   (`PeerStore` is record-only), and this surface does not
-//!   invent one.
+//!   peers` lists the declarations on record. `mesh unpair
+//!   --node <name>` is the revocation ceremony (follow-up
+//!   17): it records a `PeerRevocation` through
+//!   `Kernel::revoke_peer` — a deployment record of the
+//!   same class as the declaration it retires, not a chain
+//!   receipt — after which the peer's operations refuse as
+//!   `PeerRevoked` and the declaration leaves every
+//!   exchange list, while the declaration itself and every
+//!   verdict already recorded stay in the log untouched.
+//!   Pairing again after an unpair is a fresh declaration:
+//!   unpair, then pair with the new key, is key rotation.
 //!
 //! Fail-closed throughout, in the deployment boundary's own
 //! idiom: init over an existing deployment refuses rather
@@ -975,8 +982,9 @@ fn cmd_mesh_pair(dir: &Path, file: &Path) -> Result<(), String> {
         }
         return Err(format!(
             "PeerDisagreement: {} is already declared for {} with a DIFFERENT key — \
-             re-keying a peer is a new trust decision, not a pairing; nothing changed",
-            declaration.node, meta.tenant
+             re-keying a peer is a new trust decision, not a pairing: unpair it first \
+             (civic mesh unpair --node {}), then pair with the new artifact; nothing changed",
+            declaration.node, meta.tenant, declaration.node
         ));
     }
     // Record the pairing: provisioned through bind_mesh, the
@@ -1005,6 +1013,93 @@ fn cmd_mesh_pair(dir: &Path, file: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The revocation ceremony (follow-up 17): record a
+/// `PeerRevocation` for one declared peer through
+/// `Kernel::revoke_peer`. A deployment-record act, like the
+/// pairing it retires — no chain receipt is written, and
+/// nothing already recorded (declaration, verdicts,
+/// conflicts) is edited or removed. Refusals are typed and
+/// change nothing: the node was never paired
+/// (`UnknownPeer`), or its declaration already stands
+/// revoked (`AlreadyRevoked`).
+fn cmd_mesh_unpair(dir: &Path, node_name: &str) -> Result<(), String> {
+    let meta = read_meta(dir)?;
+    let mesh = read_mesh(dir)?;
+    if node_name == mesh.node {
+        return Err(format!(
+            "UnknownPeer: {} is this deployment's own node — a node is never its \
+             own peer, so there is no pairing to revoke; nothing changed",
+            mesh.node
+        ));
+    }
+    let tenant = TenantId::new(meta.tenant.clone());
+    let node = NodeId::new(node_name.to_string());
+    // The record, read before any write — the pair idiom:
+    // refusals happen here, before the kernel is opened, so
+    // a refused unpair changes nothing at all (opening the
+    // kernel would append the rebind's grant trace to the
+    // log). The kernel's own typed refusals remain the
+    // backstop for any state that moves between this read
+    // and the act.
+    let store =
+        AppendLogStore::open(dir.join(&meta.log)).map_err(|e| format!("cannot open log: {e:?}"))?;
+    let in_force = store
+        .get_peer(&tenant, &node)
+        .map_err(|e| format!("peer read failed: {e:?}"))?;
+    if in_force.is_none() {
+        let prior = store
+            .get_peer_revocation(&tenant, &node)
+            .map_err(|e| format!("peer read failed: {e:?}"))?;
+        drop(store);
+        return Err(match prior {
+            Some(_) => format!(
+                "AlreadyRevoked: {node_name}'s declaration for {} already stands \
+                 revoked; nothing changed",
+                meta.tenant
+            ),
+            None => format!(
+                "UnknownPeer: {node_name} has no peer record for {} — it was never \
+                 paired with this deployment; nothing changed",
+                meta.tenant
+            ),
+        });
+    }
+    drop(store);
+    let (mut kernel, _, _) = open_mesh_kernel(dir, Vec::new())?;
+    let revocation = kernel
+        .revoke_peer(&tenant, &node)
+        .map_err(|e| format!("revocation failed: {e:?}"))?;
+    drop(kernel);
+    // Verify from the log alone, the invite idiom: no
+    // declaration in force for the pair, and the revocation
+    // on record is the one just written.
+    let store =
+        AppendLogStore::open(dir.join(&meta.log)).map_err(|e| format!("cannot open log: {e:?}"))?;
+    let in_force = store
+        .get_peer(&tenant, &node)
+        .map_err(|e| format!("peer read failed: {e:?}"))?;
+    let on_record = store
+        .get_peer_revocation(&tenant, &node)
+        .map_err(|e| format!("peer read failed: {e:?}"))?;
+    if in_force.is_some() || on_record.as_ref() != Some(&revocation) {
+        return Err("recorded peer revocation is not on record in the store".to_string());
+    }
+    println!("unpaired {} for tenant {}", revocation.node, meta.tenant);
+    println!("  revoked key: {}", revocation.public_key);
+    println!(
+        "  the declaration stays in this deployment's log, retired by this \
+         revocation record; operations from {} now refuse as PeerRevoked, and \
+         every verdict already recorded stands.",
+        revocation.node
+    );
+    println!(
+        "  to trust {} again — under a rotated key, or this one — pair again \
+         with its pairing artifact.",
+        revocation.node
+    );
+    Ok(())
+}
+
 fn cmd_mesh_peers(dir: &Path) -> Result<(), String> {
     let meta = read_meta(dir)?;
     let mesh = read_mesh(dir)?;
@@ -1020,8 +1115,23 @@ fn cmd_mesh_peers(dir: &Path) -> Result<(), String> {
         peers.len(),
         meta.tenant
     );
-    for peer in peers {
+    for peer in &peers {
         println!("  {}  key {}", peer.node, peer.public_key);
+    }
+    // Revocations still in force (follow-up 17): a revoked
+    // peer whose node has no declaration standing. A node
+    // re-paired after revocation appears above, not here —
+    // the later declaration superseded the revocation.
+    let revocations = store
+        .peer_revocations_in_tenant(&tenant)
+        .map_err(|e| format!("peer read failed: {e:?}"))?;
+    for revocation in revocations {
+        if !peers.iter().any(|p| p.node == revocation.node) {
+            println!(
+                "  {}  key {}  REVOKED",
+                revocation.node, revocation.public_key
+            );
+        }
     }
     Ok(())
 }
@@ -1128,6 +1238,13 @@ fn cmd_mesh(rest: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("mesh pair needs --with <pairing artifact>\n{}", usage()))?;
             cmd_mesh_pair(&dir()?, &PathBuf::from(file))
         }
+        "unpair" => {
+            reject_unknown(args, &["--dir", "--node"])?;
+            let node = take_flag(args, "--node")?.ok_or_else(|| {
+                format!("mesh unpair needs --node <peer node name>\n{}", usage())
+            })?;
+            cmd_mesh_unpair(&dir()?, &node)
+        }
         "peers" => {
             reject_unknown(args, &["--dir"])?;
             cmd_mesh_peers(&dir()?)
@@ -1152,8 +1269,7 @@ fn cmd_mesh(rest: &[String]) -> Result<(), String> {
             cmd_mesh_import(&dir()?, &PathBuf::from(file))
         }
         other => Err(format!(
-            "unknown mesh verb {other:?} (enable / offer / pair / peers / export / import — \
-             there is no unpair: the mesh has no peer-removal concept)\n{}",
+            "unknown mesh verb {other:?} (enable / offer / pair / unpair / peers / export / import)\n{}",
             usage()
         )),
     }
@@ -1210,7 +1326,7 @@ fn cmd_serve(dir: &Path) -> Result<(), String> {
 // ---------------------------------------------------------------- main
 
 fn usage() -> String {
-    "usage:\n  civic init [--dir <path>] [--tenant <id>] [--name <founder name>] [--bind <addr>]\n  civic invite <name> [--dir <path>]\n  civic repair-invite <name> [--dir <path>]\n  civic serve [--dir <path>]\n  civic mesh enable [--dir <path>] [--node <name>]\n  civic mesh offer [--dir <path>] [--out <pairing artifact>]\n  civic mesh pair --with <pairing artifact> [--dir <path>]\n  civic mesh peers [--dir <path>]\n  civic mesh export [--dir <path>] [--out <operations file>] [--after <seq>]\n  civic mesh import --from <operations file> [--dir <path>]".to_string()
+    "usage:\n  civic init [--dir <path>] [--tenant <id>] [--name <founder name>] [--bind <addr>]\n  civic invite <name> [--dir <path>]\n  civic repair-invite <name> [--dir <path>]\n  civic serve [--dir <path>]\n  civic mesh enable [--dir <path>] [--node <name>]\n  civic mesh offer [--dir <path>] [--out <pairing artifact>]\n  civic mesh pair --with <pairing artifact> [--dir <path>]\n  civic mesh unpair --node <peer node name> [--dir <path>]\n  civic mesh peers [--dir <path>]\n  civic mesh export [--dir <path>] [--out <operations file>] [--after <seq>]\n  civic mesh import --from <operations file> [--dir <path>]".to_string()
 }
 
 fn take_flag(args: &[String], flag: &str) -> Result<Option<String>, String> {

@@ -742,6 +742,15 @@ pub trait ReceiptStore {
 /// different key for the same (tenant, node) is
 /// `AlreadyExists` — re-keying a peer is a new trust decision,
 /// not an update.
+///
+/// Revocation (follow-up 17) is the second write: a
+/// revocation record names the exact declaration it retires
+/// and ends that declaration's force — `get_peer` answers
+/// only declarations in force — while the declaration and
+/// the revocation both stay in the record. Nothing is
+/// deleted; a later declaration for the same (tenant, node)
+/// is a new record standing on its own order (re-pairing,
+/// the second half of key rotation).
 pub trait PeerStore {
     fn get_peer(
         &self,
@@ -755,6 +764,39 @@ pub trait PeerStore {
         &self,
         tenant: &TenantId,
     ) -> Result<Vec<crate::mesh::PeerDeclaration>, StoreError>;
+    /// Record a revocation. The store refuses — typed
+    /// `AlreadyExists`, the peer vocabulary's disagreement
+    /// refusal — unless a declaration in force matches the
+    /// revocation exactly (node, tenant, key): there is no
+    /// revoking a peer that is not declared, no revoking a
+    /// declaration by naming a different key, and no second
+    /// revocation of the same declaration. The kernel reads
+    /// the state first and names the case precisely
+    /// (`MeshError::PeerNotDeclared` /
+    /// `PeerAlreadyRevoked`); the store's refusal is the
+    /// backstop that keeps a racing or bypassing writer
+    /// from recording a revocation of nothing.
+    fn record_peer_revocation(
+        &mut self,
+        revocation: crate::mesh::PeerRevocation,
+    ) -> Result<(), StoreError>;
+    /// The most recent revocation recorded for one
+    /// (tenant, node), if any — whether or not a later
+    /// declaration superseded it. The import path consults
+    /// this only when no declaration is in force, to tell
+    /// a revoked peer (`PeerRevoked`) from one never
+    /// declared (`UndeclaredPeer`).
+    fn get_peer_revocation(
+        &self,
+        tenant: &TenantId,
+        node: &crate::mesh::NodeId,
+    ) -> Result<Option<crate::mesh::PeerRevocation>, StoreError>;
+    /// Every revocation recorded for one tenant, in record
+    /// order. A read for projections and tests.
+    fn peer_revocations_in_tenant(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<crate::mesh::PeerRevocation>, StoreError>;
 }
 
 /// The mesh operation log (Phase 10): the node's outbox of

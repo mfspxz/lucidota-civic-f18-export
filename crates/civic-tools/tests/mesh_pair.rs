@@ -17,11 +17,13 @@
 //!   same node name under a different key, and a
 //!   tenant-mismatched artifact each refuse with their
 //!   typed name and leave the deployment log byte-identical.
-//! - `mesh_verbs_require_enable_and_there_is_no_unpair` —
-//!   the mesh verbs refuse on a deployment that never
-//!   enabled mesh; enabling twice refuses; and `mesh
-//!   unpair` does not exist, because the mesh has no
-//!   peer-removal concept to project.
+//! - `mesh_verbs_require_enable` — the mesh verbs refuse
+//!   on a deployment that never enabled mesh; enabling
+//!   twice refuses; and `mesh unpair` of a node that was
+//!   never paired refuses `UnknownPeer` (the verb exists
+//!   since follow-up 17 built the revocation ceremony it
+//!   projects; the full ceremony is proven in
+//!   mesh_revoke.rs).
 
 use civic_core::store::{PeerStore, ReceiptStore};
 use civic_core::{verify_chain, Command, ExecutionOutcome, PlaceId, ReceiptEvent, TenantId};
@@ -375,7 +377,7 @@ fn mesh_pair_refusals_are_typed_and_change_nothing() {
 }
 
 #[test]
-fn mesh_verbs_require_enable_and_there_is_no_unpair() {
+fn mesh_verbs_require_enable() {
     let scratch = test_dir("gates");
     let e = scratch.join("e");
     init(&e, TENANT);
@@ -400,14 +402,16 @@ fn mesh_verbs_require_enable_and_there_is_no_unpair() {
         "refused re-enable rewrote the identity"
     );
 
-    // No unpair verb exists: the mesh has no peer-removal
-    // concept (PeerStore is record-only), and the CLI does
-    // not invent one.
-    let out = civic(&e, &["mesh", "unpair"]);
-    assert!(!out.status.success(), "unpair unexpectedly succeeded");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("unknown mesh verb"),
-        "unpair should be an unknown verb, stderr: {stderr}"
+    // Unpair exists (follow-up 17's revocation ceremony),
+    // but this deployment never paired anyone: the refusal
+    // is the typed UnknownPeer, and it changes nothing.
+    // (The ceremony itself — revoke, refuse, rotate — is
+    // proven end-to-end in mesh_revoke.rs.)
+    let before = log_bytes(&e);
+    civic_refuses(
+        &e,
+        &["mesh", "unpair", "--node", "node-nobody"],
+        "UnknownPeer",
     );
+    assert_eq!(log_bytes(&e), before, "refused unpair changed the log");
 }

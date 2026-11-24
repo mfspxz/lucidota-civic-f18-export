@@ -184,6 +184,29 @@ pub struct PeerDeclaration {
     pub public_key: String,
 }
 
+/// The revocation of one [`PeerDeclaration`] (follow-up 17):
+/// the ceremony Phase 10 named missing ("revocation and key
+/// rotation have no ceremony"). A revocation is a deployment
+/// record of the same class as the declaration it retires —
+/// written to the store by the kernel at an operator's act,
+/// never a tenant-chain receipt — and it is append-only in
+/// the same way: the declaration stays in the log's history,
+/// the revocation is a *later* record that ends its force.
+/// The record names the exact declaration it retires (node,
+/// tenant, key): a revocation cannot retire a declaration
+/// it does not name, and a declaration recorded after a
+/// revocation (a re-pairing — with a rotated key, or
+/// deliberately with the same key) stands on its own order
+/// in the log. Key rotation is therefore not a primitive:
+/// it is revoke, then pair with the new key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRevocation {
+    pub node: NodeId,
+    pub tenant: TenantId,
+    /// The public key of the declaration retired, hex.
+    pub public_key: String,
+}
+
 /// The signed operation's payload: everything a receiver
 /// needs to validate and re-execute, and nothing it must
 /// trust. The canonical serialisation of this struct is the
@@ -354,6 +377,12 @@ pub enum RejectionReason {
     BadSignature,
     /// The origin is not a declared peer for this tenant.
     UndeclaredPeer,
+    /// The origin was a declared peer for this tenant and
+    /// the declaration was revoked (follow-up 17): the peer
+    /// is known, named, and no longer trusted. Distinct
+    /// from `UndeclaredPeer` so the verdict registry records
+    /// *that trust was withdrawn*, not that it never was.
+    PeerRevoked,
     /// The receiver does not host the op's tenant.
     UnknownTenant,
     /// The op id (origin + chain position) is already
@@ -642,6 +671,24 @@ pub enum MeshError {
     /// A peer declaration at bind disagrees with the record
     /// already held (same node + tenant, different key).
     PeerDisagreement {
+        node: NodeId,
+        tenant: TenantId,
+    },
+    /// A revocation was asked for a (tenant, node) that has
+    /// no peer record at all — no declaration stands and no
+    /// revocation stands. There is nothing to revoke, and
+    /// the refusal is typed so the operator can tell "never
+    /// paired" from "already revoked" (follow-up 17).
+    PeerNotDeclared {
+        node: NodeId,
+        tenant: TenantId,
+    },
+    /// A revocation was asked for a (tenant, node) whose
+    /// declaration already stands revoked: the ceremony is
+    /// not idempotent, because a second revocation record
+    /// would claim a second act that did not happen
+    /// (follow-up 17).
+    PeerAlreadyRevoked {
         node: NodeId,
         tenant: TenantId,
     },
