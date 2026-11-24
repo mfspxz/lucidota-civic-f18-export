@@ -34,6 +34,7 @@ version = "0.1.0"
 dependencies = [
  "civic-core",
  "civic-store",
+ "organelle-manifest",
  "serde",
  "serde_json",
 ]
