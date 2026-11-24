@@ -32,7 +32,15 @@
 //! - **expiring**: the grant TTL is clamped to the civic
 //!   capability's remaining lifetime (and to the binding's
 //!   `max_ttl_secs`), so host authority never outlives the civic
-//!   capability that justified it.
+//!   capability that justified it. Two clocks touch a grant and
+//!   their division of labour is pinned (follow-up 16): civic
+//!   logical time governs *whether* a grant may be minted and
+//!   the TTL *duration* it is minted with; the host's wall clock
+//!   alone governs the grant's death — it stamps `exp` at issue
+//!   and is the only clock verification reads. The expiry this
+//!   binding reports is the token's own signed `exp`, read back
+//!   from the issued token, never recomputed from a second
+//!   clock read.
 //! - **single-use**: one minting, one invocation; a replayed token
 //!   is denied by the host's replay cache, receipted.
 //! - **receipted**: every host call — execution, denial, rejection —
@@ -158,7 +166,13 @@ pub struct MintedGrant {
     pub token: String,
     /// The grant subject: `civic/{tenant}/{person}`.
     pub caller: String,
-    /// Host wall-clock expiry of the grant, unix seconds.
+    /// Host wall-clock expiry of the grant, unix seconds: the
+    /// issued token's own signed `exp`, read back from the token
+    /// (follow-up 16's pin — the host wall clock governs the
+    /// grant's life, and the token is its only authoritative
+    /// statement). `0` if the token's payload could not be read,
+    /// which reports the grant as already expired rather than
+    /// inventing an instant it does not have.
     pub expires_at: u64,
     /// The civic action whose capability justified the minting.
     pub capability_action: String,
@@ -327,6 +341,12 @@ impl TypedBinding {
         };
         // TTL: the grant never outlives the capability that justified
         // it (in civic time), and never outlives the binding ceiling.
+        // The TTL is a *duration* computed in civic time; the death
+        // *instant* it names is fixed by the host's wall clock when
+        // the host stamps the token, and that clock alone governs
+        // the grant from there (follow-up 16). A constant offset
+        // between the clocks cancels in the duration; the binding
+        // ceiling bounds the TTL in every frame.
         let ttl = match cap.expiry {
             Some(expiry) => {
                 let remaining = expiry - req.now;
@@ -347,10 +367,20 @@ impl TypedBinding {
             vec![binding.host_capability.clone()],
             ttl,
         );
+        // The token's own signed `exp` — the host stamped it from
+        // its wall clock at issue, and that stamp is the grant's
+        // expiry. This used to be recomputed here as
+        // `unix_now() + ttl`: a second read of the wall clock,
+        // taken after the host's own, which names the true `exp`
+        // only when no second boundary falls between the two
+        // reads. Read the token, not the clock again (follow-up
+        // 16). An unreadable payload reports 0 — already expired —
+        // rather than a fabricated instant.
+        let expires_at = grant_exp(&token).unwrap_or(0);
         Ok(MintedGrant {
             token,
             caller,
-            expires_at: organelle_manifest::unix_now() + ttl,
+            expires_at,
             capability_action: binding.action.clone(),
         })
     }
@@ -392,6 +422,31 @@ impl TypedBinding {
             }),
         }
     }
+}
+
+/// The grant's expiry, read from the issued token's signed payload
+/// (`exp`). The token is the only authoritative statement of when
+/// the grant dies: the host stamps `exp` from its wall clock at
+/// issue (`iat + ttl`) and verification reads the same clock. Any
+/// holder of the token can decode the payload — it is hex of
+/// canonical JSON, and the HMAC tag is what makes it trustworthy,
+/// not secrecy — so the binding reports exactly what the token
+/// says instead of estimating it from a clock of its own.
+fn grant_exp(token: &str) -> Option<u64> {
+    let (payload_hex, _tag) = token.split_once('.')?;
+    let bytes = hex_decode(payload_hex)?;
+    let payload: Value = serde_json::from_slice(&bytes).ok()?;
+    payload.get("exp")?.as_u64()
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
 /// Walk `Capability::permits`' checks in its own order and name the
