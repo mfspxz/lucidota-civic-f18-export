@@ -31,10 +31,7 @@ fn fail(message: String) -> ! {
     std::process::exit(2);
 }
 
-fn serve<S: civic_core::Repository + Send + 'static>(
-    store: S,
-    config: HostConfig,
-) -> ! {
+fn serve<S: civic_core::Repository + Send + 'static>(store: S, config: HostConfig) -> ! {
     let bind_addr = config.bind_addr.clone();
     let host = match Host::start(store, config) {
         Ok(h) => h,

@@ -1436,10 +1436,7 @@ impl SyncStore for MemoryStore {
             .find(|r| r.entity_kind == kind && r.entity_id == entity_id)
             .map(|r| r.tenant.clone()))
     }
-    fn sync_records_in_tenant(
-        &self,
-        tenant: &TenantId,
-    ) -> Result<Vec<SyncRecord>, StoreError> {
+    fn sync_records_in_tenant(&self, tenant: &TenantId) -> Result<Vec<SyncRecord>, StoreError> {
         Ok(self
             .sync_records
             .values()
@@ -2664,10 +2661,7 @@ impl SyncStore for AppendLogStore {
     ) -> Result<Option<TenantId>, StoreError> {
         self.inner.locate_sync_record(kind, entity_id)
     }
-    fn sync_records_in_tenant(
-        &self,
-        tenant: &TenantId,
-    ) -> Result<Vec<SyncRecord>, StoreError> {
+    fn sync_records_in_tenant(&self, tenant: &TenantId) -> Result<Vec<SyncRecord>, StoreError> {
         self.inner.sync_records_in_tenant(tenant)
     }
     fn commit_sync_record(

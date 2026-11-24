@@ -33,11 +33,11 @@ use crate::forms::{
     ReviewDecision, Submission, SubmissionState,
 };
 use crate::id::{
-    AssignmentId, ContentDocumentId, DependencyId, EventId, FileReferenceId,
-    FormDefinitionId, InventoryObservationId, MembershipId, MessageId, MilestoneId,
-    NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId, PersonId, PlaceId,
-    ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId,
-    Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
+    AssignmentId, ContentDocumentId, DependencyId, EventId, FileReferenceId, FormDefinitionId,
+    InventoryObservationId, MembershipId, MessageId, MilestoneId, NotificationPreferenceId,
+    OccurrenceId, OrganizationId, OutboxEntryId, PersonId, PlaceId, ProjectId, ReservationId,
+    ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId, Revision, RoleId,
+    ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 use crate::identity::AuthenticatedPrincipal;
 use crate::messaging::{
@@ -4154,11 +4154,11 @@ impl<S: Repository> Kernel<S> {
             StoreError::Unavailable(detail) => {
                 ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(detail))
             }
-            StoreError::CorruptLog { line, detail } => ExecutionOutcome::Unknown(
-                UnknownReason::StoreUnavailable(format!(
+            StoreError::CorruptLog { line, detail } => {
+                ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
                     "corrupt append log at line {line}: {detail}"
-                )),
-            ),
+                )))
+            }
         }
     }
 }

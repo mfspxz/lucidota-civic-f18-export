@@ -700,10 +700,7 @@ pub trait SyncStore {
     /// Every sync record in this tenant. A read for
     /// projections and tests — this is the set Phase 10's
     /// replication will offer to peers.
-    fn sync_records_in_tenant(
-        &self,
-        tenant: &TenantId,
-    ) -> Result<Vec<SyncRecord>, StoreError>;
+    fn sync_records_in_tenant(&self, tenant: &TenantId) -> Result<Vec<SyncRecord>, StoreError>;
     fn commit_sync_record(
         &mut self,
         expected: Option<Revision>,
