@@ -732,3 +732,194 @@ DocumentPublished receipt IS the editorial present. The
 source kept a whole table to know what was on; the
 receipt chain had been keeping that fact since Phase 1,
 as a side effect of refusing to mutate without one.
+
+## Phase 12 — hostile review, benchmarks, the verdict (2026-11-24)
+
+Security:
+ST-08 fell to the same move as ST-03, eleven phases
+later: don't check the number, claim it. The budget
+stage reads the accounting record and commits the
+incremented counter inside the pipeline, so "the ledger
+couldn't be read" has exactly one mapping — Unknown —
+and "no budget was provisioned" is a different fact
+with a different shape (an absent record, not a failed
+read). The source collapsed those two facts into one
+permissive value. Most of this conversion's security
+story is that collapse, refused in different costumes:
+tenant (Phase 1), consent (Phase 6), visibility
+(Phase 5), and now cost.
+
+Bad result (the review's one confirmed break):
+verify_chain cannot see a tail-truncated export. It
+checks consistency from GENESIS, and a shortened chain
+is consistent. I went in expecting reorder/removal/
+tamper to be the interesting attacks; they all failed,
+boringly, and the boring one — just cut the end off —
+walked through. It is a medium finding, not a high one:
+nothing in-system is forged, and the kernel's own chain
+is the independent source. But an auditor holding only
+an export can be shown a history with the recent past
+missing, and the verifier will call it whole. Recorded
+as HR-2a, top open item, witnessed by a test asserting
+the behaviour I wish weren't true.
+
+Interesting:
+The report generator's first act was to refuse two of
+its own phase's claims. ST-08 and HR-2a sat in
+BLOG_FACTS as PROVEN with receipt anchors that did not
+exist yet; the tool reported them UNRESOLVED until the
+receipts landed, then resolved 14/14. §35's separation
+— journal interprets, machine measures — earned its
+keep in the last hour of the experiment it was written
+for.
+
+Bad result:
+BLOG_FACTS.jsonl did not exist until this phase. §20
+required it from the start; eleven phases of lanes
+(including several of mine) wrote journals, notebooks
+and ledgers and never created the claim register. It
+exists now, built from the record — but the honest
+sentence is that the experiment ran most of its length
+without one of its required instruments, and only the
+phase that had to consume it noticed.
+
+Interesting:
+The benchmark inversion. The append-log store, doing
+strictly more work per command, outran the memory store
+— because append_receipt clones the receipt vector, so
+cost grows with chain length and the shorter run wins.
+A benchmark that contradicts its own intuition is the
+useful kind: it found the one quadratic in the system
+without anyone profiling for it.
+
+## §38 — definition of done, item by item (final entry)
+
+One core: PROVEN. One kernel (crates/civic-core/src/
+kernel.rs) executes every mutation in every deployment
+form; Phases 8–11 added transports and projections with,
+in Phase 11's case, zero core lines (commit ebf7186,
+receipt p11-001).
+
+One command model: PROVEN. Typed Command enum, §14;
+every phase extended the same enum through the same
+pipeline; no deployment has a private command path
+(proving_slice + hosted + local + mesh suites).
+
+One authorization pipeline: PROVEN, with the Phase 1
+scar recorded — the pipeline is native (~1,400 lines),
+not organelle-host's, because host grants are strings
+and §6 capabilities are values (notebook Phase 1;
+BLOG_FACTS DISPROVEN entry). One pipeline, yes; the
+borrowed one, no.
+
+One receipt model: PROVEN. Hash-chained receipts from
+Phase 1; standalone + per-tenant verification from
+Phase 2; the chain designed Phase 2's lifecycle and
+Phase 10's envelope. One caveat, HR-2a: an export
+verifies standalone only against internal consistency
+— tail truncation is invisible without an independent
+head. The model is one; its standalone-export strength
+is less than this notebook implied in Phase 2.
+
+One tenant model: PROVEN. Tenant context is typed and
+required from Phase 1; HR-1's five forgery variants all
+failed in Phase 12.
+
+One content model: PROVEN. ContentDocument +
+ContentRevision + publication pointer (Phase 7),
+consumed unchanged by hosted, local, mesh and the
+Cute City projection.
+
+Supports Cute City web: PROVEN at the level the phases
+claimed — the slice over HTTP under the Cute City
+tenant configuration (Phase 8) and the Cute City
+projection + World Pack (Phase 11). NOT PROVEN beyond
+that level: there is no rendered diorama skin; nobody
+can *look* at Cute City yet (Phase 11's own bad result
+stands).
+
+Supports a neutral hosted tenant: PROVEN (Phase 8:
+two tenants over one socket, identical chains,
+cross-tenant forgery denied over HTTP).
+
+Supports local pals: PROVEN as deployment machinery
+(Phase 9: append-log local host, restart survival,
+torn-log refusal; Phase 12's budget replay rides the
+same log). NOT PROVEN as a product surface: `civic
+init` / `civic invite` (§27) is not built — a pal
+cannot yet install this; an operator can.
+
+Supports mesh pals: PROVEN (Phase 10: replication,
+idempotent replay, partition conflicts preserved and
+resolvable, capacity over-claim surfacing as conflict;
+Phase 12 HR-3: cross-tenant replay rejected). One
+named cost stands: terminal verdicts burn out-of-order
+ops (Phase 10; BLOG_FACTS DISPROVEN entry).
+
+Without divergent domain logic: PROVEN. The four
+deployments differ in configuration, transport and
+provisioning only; the journals record zero
+tenant-specific backend patches, and Phase 11 is the
+extreme case (a new client crate, zero core changes).
+
+cargo fmt --check: PROVEN (clean on the final tree).
+cargo clippy --workspace --all-targets -- -D warnings:
+PROVEN (clean on the final tree).
+cargo test --workspace: PROVEN — 114/114 on the final
+tree, run by this lane (98 at Phase 10's close, 103 at
+Phase 11's, +11 in this phase).
+
+Concurrency tests pass: PROVEN — at the boundary each
+phase stated: single-kernel races exact (Phases 2, 3,
+4, 7), multi-kernel divergence surfacing as preserved
+conflict rather than oversell or overwrite (Phase 10).
+No stronger claim is made.
+
+Isolation tests pass: PROVEN (Phase 1 hostile suite,
+Phase 8 hosted negative tests, Phase 12 HR-1/HR-3).
+
+Offline tests pass: PROVEN (Phase 9 local suite +
+append-log crash suite).
+
+Mesh conflict tests pass: PROVEN (Phase 10).
+
+Private storage tests pass: PROVEN (Phase 5, ST-04).
+
+Capability tests pass: PROVEN (every phase's pipeline
+tests; Phase 12 HR-4 for the composed-escalation form).
+
+Hostile review passes: NOT PROVEN in the mission's
+strict form. §37 asks that confirmed high-severity
+findings be fixed before completion; this review
+confirmed no high-severity finding — and one
+medium-severity finding, HR-2a, left open by decision
+and recorded as the top open item. The strict verdict
+is therefore NOT PROVEN, and the reason is one named
+finding, not a general gap.
+
+Conversion ledger verifies: PROVEN. 170 receipts
+(through p12-006), every line parses, consumed end to
+end by the §35 generator on the final tree.
+
+Article facts resolve to evidence: PROVEN. 14/14
+PROVEN claims in BLOG_FACTS resolve every anchor
+(receipt / commit / test / file) under the generator's
+mechanical check; 5 UNKNOWN and 2 DISPROVEN claims are
+carried verbatim in its output.
+
+All UNKNOWN claims remain labeled UNKNOWN: PROVEN.
+The conversion ratio is UNKNOWN (source LOC never
+measurable). Hosted concurrent-load throughput is
+UNKNOWN. The source's cron authentication is UNKNOWN.
+The mesh re-verdict design is UNKNOWN. 10,000-tenant
+scale is UNKNOWN. None of these is smoothed anywhere
+in the journals, the facts file, or this verdict.
+
+The milestone verdict, in one sentence: the conversion
+is DONE as a conversion — one system, four deployment
+forms, ten of ten source fault classes eliminated with
+named tests — and it is NOT DONE as a product: no CLI
+a pal can install, no skin a person can look at, one
+verifier weakness open, and the headline efficiency
+ratio unmeasurable because the source went dark before
+anyone counted it. Both halves are the result.

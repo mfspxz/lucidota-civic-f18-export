@@ -11,7 +11,12 @@ each carries a PHASE 1 EVIDENCE block naming its passing test.
 PHASE 3 EVIDENCE block. **Phase 5 update (2026-11-24): ST-04 is
 now PROVEN** — see its PHASE 5 EVIDENCE block. **Phase 6 update
 (2026-11-24): ST-05 is now PROVEN** — see its PHASE 6 EVIDENCE
-block. ST-08 remains UNKNOWN (later phases).
+block. **Phase 12 update (2026-11-24): ST-08 is now PROVEN** —
+see its PHASE 12 EVIDENCE block. With that, all ten entries
+in this register are PROVEN; the register's open surface is
+no longer a source fault but the hostile review's HR-2a
+(receipt-export tail truncation), which is not a source
+fault and lives in `phase-12-review.md`.
 **Phase 8 update (2026-11-24): ST-01, ST-02, ST-09 each gained
 a PHASE 8 EVIDENCE block** — the invariants, already PROVEN at
 kernel level, are now also proven at the hosted deployment
@@ -606,7 +611,56 @@ verdict and no model call is dispatched.
 RECEIPT
 conversion-ledger `secaut-009`; autopsy F-08.
 
-STATE: UNKNOWN
+PHASE 12 EVIDENCE (2026-11-24)
+The named test exists and passes
+(crates/civic-store/tests/budget.rs), in the strengthened
+form this phase's brief required: the verdict for an
+unreadable accounting record is `Unknown` (the mission's
+§7 type), and the test asserts the store is byte-identical
+afterwards — the assistant mutated nothing — while an
+unbudgeted human on the same fault-injected store executes
+unaffected. The mechanism is a claim, not a check: a
+`UsageBudget` is a deployment-provisioned store record
+(there is no budget command and no configuration path —
+ST-09's rule applied to caps), and pipeline stage 5.5,
+after capability and policy and before any state work,
+reads the budget, reads the window's `UsageRecord`, and
+commits the incremented counter against its expected
+revision. The source's failure is unrepresentable in this
+shape for the same reason F-03's was: the count a command
+is judged against is claimed inside its own authorization,
+and the read that could fail has exactly one mapping —
+`Err` → Unknown → no mutation. There is no path on which
+an unreadable ledger reads as zero: absence of a budget
+*record* means "not budget-subject" (a provisioning fact,
+visible in the store), while failure to *read* the record
+is Unknown for budgeted and unbudgeted alike at the budget
+lookup, and for the budgeted at the accounting read.
+Companion tests: `budget_cap_claims_exactly_at_limit_and_
+window_rolls_over` (exactly the limit claims; the denial
+is the typed, receipted `DenyReason::BudgetExhausted`;
+the window rolls at its boundary — the first rollover
+implementation committed the fresh record with
+expected=None over the expired one and the test caught
+it; the fix is a revision-checked replacement),
+`unbudgeted_principal_is_never_capped`,
+`budget_provisioning_refuses_non_caps_and_stale_revisions`
+(a zero limit or zero period is refused at provision: a
+budget that cannot cap is F-08 wearing a configuration
+costume), `budget_survives_append_log_replay`. Semantics
+named plainly: a unit buys one command that passed
+authorization — a later state-stage denial has still
+spent its turn, as the source's turn caps counted turns.
+Mesh note: import re-executes through the same pipeline,
+so a budget provisioned on a receiving node also gates
+imported ops by that principal; a BudgetExhausted denial
+at import is an authorization denial (RejectedRemote),
+not a state divergence. Workspace at the time of the
+run: 114/114 tests green, fmt + clippy clean. Conversion
+receipts: `p12-001`; commits `3b8ec90`, `1778c38`,
+`7b3e28f`, `1eed5c0`.
+
+STATE: PROVEN
 
 ---
 
