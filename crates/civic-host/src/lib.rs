@@ -35,15 +35,29 @@
 //!
 //! Authentication is the §5 adapter, and this crate is that
 //! adapter for hosted deployments: a bearer credential names
-//! an `IdentityBinding` provisioned in the store; resolution
-//! reads the binding through the tenant-fenced binding store
-//! and produces the canonical `AuthenticatedPrincipal`, bound
-//! to the binding's home tenant. After that point provider
-//! semantics end — the kernel sees only the principal. Domain
-//! reads go through the kernel's read questions
-//! (`published_content`); the receipt export is gated by the
-//! host to the principal's own tenant, a transport rule that
-//! is stricter than the kernel method it wraps, never wider.
+//! an `IdentityBinding` provisioned in the store, and startup
+//! resolves every credential through its binding into the
+//! canonical `AuthenticatedPrincipal`, bound to the binding's
+//! home tenant. Resolution is startup state, not a per-request
+//! store read (follow-up 12): bindings are deployment
+//! configuration — the only writer of a binding in a running
+//! deployment is this adapter's own startup provisioning, and
+//! no kernel command creates, modifies, or deletes one — so
+//! a per-request re-read could only ever return what startup
+//! already proved, at the price of a store read inside the
+//! kernel lock on every request (follow-up 8 priced that lock
+//! time: unauthenticated traffic queued behind real work
+//! exactly like authenticated traffic). Bindings change
+//! through deployment change — a restart — visibly. After
+//! resolution provider semantics end: the kernel sees only
+//! the principal. Domain reads go through the kernel's read
+//! questions (`published_content`); the receipt export is
+//! gated by the host to the principal's own tenant, a
+//! transport rule that is stricter than the kernel method it
+//! wraps, never wider — and the export itself snapshots the
+//! chain under the lock and serialises outside it, so the
+//! lock's longest tenant no longer holds every mutation
+//! waiting while a whole chain renders to JSON.
 //!
 //! Organelle tools (follow-up 4) are the same shape, one
 //! boundary further out. A deployment started with
@@ -64,6 +78,31 @@
 //! organelle host refuses startup — F-02's shape, again:
 //! configuration absence or error narrows the surface to
 //! zero, never wider.
+//!
+//! Mesh exchange (follow-up 14) is the same shape at the
+//! replication boundary. A deployment started with
+//! `Host::start_with_mesh` binds the kernel with the node's
+//! signing identity (`Kernel::bind_mesh`); the peer
+//! declarations already on record in the store stand — serve
+//! provisions none, exactly as the CLI's mesh verbs open the
+//! kernel. The surface is two routes, `GET /t/{tenant}/mesh/
+//! export` and `POST /t/{tenant}/mesh/import`, carrying the
+//! very bytes the CLI's file exchange carries: export renders
+//! `Kernel::export_ops`' signed operations, import feeds a
+//! signed-operation list to `Kernel::import_op`, whose
+//! re-execution is the only validation — the host adds no
+//! trust of its own (§10: network position is not authority;
+//! §11: no mesh-specific CRUD — these are the replication
+//! verbs projected, §25, not entity operations). The
+//! transport gates only narrow, in the receipts export's
+//! idiom: the caller must be a principal bound to the route's
+//! tenant, and an import body naming another tenant's
+//! operations is refused whole before the kernel is touched.
+//! A deployment bound without an identity has no mesh
+//! surface (the routes answer 404). There is no sync loop,
+//! no peer dialing, no discovery: a peer's operations arrive
+//! because someone presents them, and leave the same way —
+//! the transport moved; the exchange discipline did not.
 
 pub mod http;
 
@@ -71,7 +110,8 @@ use civic_core::capability::CapabilityGrant;
 use civic_core::identity::IdentityAssurance;
 use civic_core::{
     AuthenticatedPrincipal, BindError, Command, ContentDocumentId, DenyReason, ExecutionOutcome,
-    IdentityBinding, Kernel, PersonId, ReadOutcome, Receipt, Repository, Request, TenantId,
+    IdentityBinding, ImportOutcome, Kernel, NodeIdentity, PersonId, ReadOutcome, Receipt,
+    Repository, Request, SignedOp, TenantId,
 };
 use civic_organelle::{BindingDenial, DenyKind, ToolBinding, ToolRequest, TypedBinding};
 use civic_store::{AppendLogStore, MemoryStore};
@@ -163,11 +203,25 @@ pub enum HostError {
 pub struct Host<S: Repository + Send + 'static> {
     kernel: Mutex<Kernel<S>>,
     credentials: Vec<Credential>,
+    /// Each credential's principal, resolved once at startup
+    /// against the binding on record (see the crate docs):
+    /// `principals[i]` is who `credentials[i]`'s bearer token
+    /// authenticates as. The §5 adapter answers "who is
+    /// calling" from this startup state — it never touches
+    /// the store, or the kernel lock, to resolve a request.
+    principals: Vec<AuthenticatedPrincipal>,
     host_routes: BTreeMap<String, TenantId>,
     /// The declared organelle tool bindings, validated against
     /// the linked organelle host at startup. `None` is a
     /// deployment with no tools surface at all.
     tools: Option<Arc<TypedBinding>>,
+    /// Whether the kernel was bound with a node identity
+    /// (`Host::start_with_mesh`). The identity itself lives
+    /// in the kernel; this flag is the host's knowledge that
+    /// the mesh exchange surface exists in this deployment —
+    /// `false` and the mesh routes answer 404, in exactly the
+    /// way an undeclared tools surface does.
+    mesh: bool,
 }
 
 impl<S: Repository + Send + 'static> Host<S> {
@@ -180,7 +234,28 @@ impl<S: Repository + Send + 'static> Host<S> {
     /// (which runs its own ST-02 capability checks). Any
     /// failure aborts startup; there is no degraded mode.
     pub fn start(store: S, config: HostConfig) -> Result<Self, HostError> {
-        Self::start_impl(store, config, None)
+        Self::start_impl(store, config, None, None)
+    }
+
+    /// Start a hosted deployment as a mesh node (follow-up
+    /// 14): the kernel binds through `Kernel::bind_mesh` with
+    /// the deployment's node identity, so the deployment can
+    /// sign its exports and its op log becomes exchangeable
+    /// over the mesh surface. Peer declarations are NOT
+    /// provisioned here — the declarations on record in the
+    /// store (recorded by the pairing path at bind) stand as
+    /// they are, the same opening the CLI's mesh verbs use.
+    /// The identity is deployment secret material supplied by
+    /// the operator surface (the CLI derives it from
+    /// `mesh.json`); it is never read from `HostConfig`,
+    /// because configuration is not where this deployment
+    /// keeps its secrets.
+    pub fn start_with_mesh(
+        store: S,
+        config: HostConfig,
+        node: NodeIdentity,
+    ) -> Result<Self, HostError> {
+        Self::start_impl(store, config, None, Some(node))
     }
 
     /// Start a hosted deployment with an organelle host linked
@@ -196,13 +271,14 @@ impl<S: Repository + Send + 'static> Host<S> {
         organelles: Arc<OrganelleHost>,
         tool_bindings: Vec<ToolBinding>,
     ) -> Result<Self, HostError> {
-        Self::start_impl(store, config, Some((organelles, tool_bindings)))
+        Self::start_impl(store, config, Some((organelles, tool_bindings)), None)
     }
 
     fn start_impl(
         mut store: S,
         config: HostConfig,
         organelles: Option<(Arc<OrganelleHost>, Vec<ToolBinding>)>,
+        mesh: Option<NodeIdentity>,
     ) -> Result<Self, HostError> {
         if config.credentials.is_empty() {
             return Err(HostError::NoAuthMaterial);
@@ -246,7 +322,13 @@ impl<S: Repository + Send + 'static> Host<S> {
 
         // Every credential must resolve NOW. A deployment whose
         // auth material is partly missing does not start partly
-        // permissive — it does not start (F-02).
+        // permissive — it does not start (F-02). The principal
+        // each credential resolves to is kept: it is the §5
+        // adapter's answer for the deployment's whole life,
+        // because the binding it was resolved from is
+        // deployment configuration that nothing in the kernel
+        // can change under a running host (see the crate docs).
+        let mut principals = Vec::with_capacity(config.credentials.len());
         for cred in &config.credentials {
             let binding = store
                 .get_binding(&cred.tenant, &cred.binding)
@@ -261,9 +343,26 @@ impl<S: Repository + Send + 'static> Host<S> {
                     binding: cred.binding.clone(),
                 });
             }
+            principals.push(AuthenticatedPrincipal::new(
+                binding.person,
+                cred.assurance,
+                Some(binding.tenant),
+            ));
         }
 
-        let kernel = Kernel::bind(store, config.bootstrap_grants).map_err(HostError::KernelBind)?;
+        // The kernel binds last-but-one, through the mesh
+        // bind when this deployment is a node: `bind_mesh`
+        // with no declarations to provision — the store's
+        // records are the peer state, and re-provisioning
+        // them from a second source at serve time would give
+        // pairing two writers. Without an identity this is
+        // the ordinary `Kernel::bind`, byte for byte.
+        let mesh_enabled = mesh.is_some();
+        let kernel = match mesh {
+            Some(node) => Kernel::bind_mesh(store, config.bootstrap_grants, Some(node), Vec::new()),
+            None => Kernel::bind(store, config.bootstrap_grants),
+        }
+        .map_err(HostError::KernelBind)?;
 
         // The tools surface binds last and fails the same way
         // everything else here fails: at startup, by refusal.
@@ -283,40 +382,35 @@ impl<S: Repository + Send + 'static> Host<S> {
         Ok(Self {
             kernel: Mutex::new(kernel),
             credentials: config.credentials,
+            principals,
             host_routes: config.host_routes,
             tools,
+            mesh: mesh_enabled,
         })
     }
 
     /// The §5 adapter: resolve the request's bearer credential
-    /// through its `IdentityBinding` into the canonical
-    /// principal, bound to the binding's home tenant. Any
-    /// failure — no header, unknown token, binding gone —
-    /// yields NO principal. The kernel then decides what an
-    /// unauthenticated request may do (for mutations: nothing,
-    /// receipted).
-    fn resolve_principal(
-        &self,
-        kernel: &Kernel<S>,
-        req: &HttpRequest,
-    ) -> Option<AuthenticatedPrincipal> {
+    /// into the canonical principal startup produced for it,
+    /// bound to its binding's home tenant. Any failure — no
+    /// header, unknown token — yields NO principal. The kernel
+    /// then decides what an unauthenticated request may do
+    /// (for mutations: nothing, receipted). Resolution reads
+    /// no store and takes no lock (follow-up 12): the binding
+    /// was read once, at startup, when its absence or
+    /// disagreement refused the deployment's existence — a
+    /// per-request re-read under the kernel lock bought no
+    /// verdict this lookup does not already give, because no
+    /// code path in a running deployment writes bindings.
+    fn resolve_principal(&self, req: &HttpRequest) -> Option<AuthenticatedPrincipal> {
         let token = req
             .header("authorization")?
             .strip_prefix("Bearer ")
             .or_else(|| req.header("authorization")?.strip_prefix("bearer "))?;
-        let cred = self
+        let idx = self
             .credentials
             .iter()
-            .find(|c| token_eq(&c.token, token))?;
-        let binding = kernel
-            .store()
-            .get_binding(&cred.tenant, &cred.binding)
-            .ok()??;
-        Some(AuthenticatedPrincipal::new(
-            binding.person,
-            cred.assurance,
-            Some(binding.tenant),
-        ))
+            .position(|c| token_eq(&c.token, token))?;
+        self.principals.get(idx).cloned()
     }
 
     /// Tenant selection (§3 at the boundary). Two selector
@@ -355,7 +449,14 @@ impl<S: Repository + Send + 'static> Host<S> {
     /// server passes wall-clock seconds; the core never reads
     /// a clock, and neither does this handler).
     pub fn handle(&self, req: &HttpRequest, now: i64) -> HttpResponse {
-        let segments: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
+        // The request target may carry a query string (the
+        // mesh export's `after` cursor is the first consumer);
+        // routing sees the path alone, handlers see both.
+        let (path_only, query) = match req.path.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (req.path.as_str(), ""),
+        };
+        let segments: Vec<&str> = path_only.split('/').filter(|s| !s.is_empty()).collect();
         if segments.as_slice() == ["health"] {
             return HttpResponse::text(200, "ok");
         }
@@ -371,6 +472,8 @@ impl<S: Repository + Send + 'static> Host<S> {
             ["receipts"] => self.handle_receipts(path_tenant, req),
             ["content", document] => self.handle_content(path_tenant, document, req),
             ["tools", codon, op] => self.handle_tool(path_tenant, codon, op, req, now),
+            ["mesh", "export"] => self.handle_mesh_export(path_tenant, req, query),
+            ["mesh", "import"] => self.handle_mesh_import(path_tenant, req, now),
             _ => HttpResponse::json(404, &serde_json::json!({ "error": "no such route" })),
         }
     }
@@ -399,14 +502,23 @@ impl<S: Repository + Send + 'static> Host<S> {
                 )))
             }
         };
-        let mut kernel = self.kernel.lock().expect("kernel lock");
-        let principal = self.resolve_principal(&kernel, req);
+        // Resolution is startup state (follow-up 12): it is
+        // answered before the lock is taken, so the adapter's
+        // half of the denial path — "who is calling" — never
+        // queues behind, or adds to, the kernel's serial work.
+        // The lock is then held for exactly the execution,
+        // whose receipted verdict (a denial for an
+        // unauthenticated request included) is the kernel's.
+        let principal = self.resolve_principal(req);
         let request = Request {
             tenant: Some(tenant),
             principal,
             command,
         };
-        let outcome = kernel.execute(&request, now);
+        let outcome = {
+            let mut kernel = self.kernel.lock().expect("kernel lock");
+            kernel.execute(&request, now)
+        };
         outcome_response(outcome)
     }
 
@@ -418,14 +530,15 @@ impl<S: Repository + Send + 'static> Host<S> {
             Ok(t) => t,
             Err(reason) => return outcome_response(ExecutionOutcome::Denied(reason)),
         };
-        let kernel = self.kernel.lock().expect("kernel lock");
         // Transport gate, stricter than the kernel method it
         // wraps: a tenant's receipt chain is that tenant's
         // evidence, so the export answers only a principal
         // bound to the tenant it names. `export_receipts`
         // itself is tenant-filtered; this gate decides WHO may
-        // ask. It can only narrow, never widen.
-        let principal = match self.resolve_principal(&kernel, req) {
+        // ask. It can only narrow, never widen. The gate is
+        // answered from startup resolution state, before any
+        // lock is taken (follow-up 12).
+        let principal = match self.resolve_principal(req) {
             None => return outcome_response(ExecutionOutcome::Denied(DenyReason::Unauthenticated)),
             Some(p) => p,
         };
@@ -434,16 +547,188 @@ impl<S: Repository + Send + 'static> Host<S> {
                 DenyReason::PrincipalBoundElsewhere,
             ));
         }
-        match kernel.export_receipts(&tenant) {
-            Ok(receipts) => HttpResponse::json(
+        // Snapshot under the lock, serialise outside it
+        // (follow-up 12). The export was the lock's longest
+        // tenant (follow-up 8): rendering a whole chain to
+        // JSON while holding the lock made every mutation in
+        // the deployment wait for one reader's response body.
+        // What the lock must protect is the snapshot — the
+        // tenant's receipts as of one moment, in chain order —
+        // and that is all it is held for now; the verdict and
+        // the body bytes are exactly what they were.
+        let receipts = {
+            let kernel = self.kernel.lock().expect("kernel lock");
+            match kernel.export_receipts(&tenant) {
+                Ok(r) => r,
+                Err(e) => {
+                    return HttpResponse::json(
+                        503,
+                        &serde_json::json!({
+                            "error": format!("receipt export unavailable: {e:?}")
+                        }),
+                    )
+                }
+            }
+        };
+        HttpResponse::json(
+            200,
+            &serde_json::to_value(&receipts).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// One mesh export (follow-up 14):
+    /// `GET /t/{tenant}/mesh/export[?after=<seq>]`.
+    ///
+    /// The response body is `Kernel::export_ops`' signed
+    /// operations in their ordinary serde projection — the
+    /// same bytes, in the same shape, that the CLI's
+    /// `mesh export` writes to the file an operator carries.
+    /// The gates are the receipts export's, for the same
+    /// reason: what leaves this route is the tenant's signed
+    /// history, so the caller must be a principal bound to
+    /// the tenant it names. The operations are snapshotted
+    /// under the lock and serialised outside it (follow-up
+    /// 12's shape): the lock's tenants are mutations and
+    /// imports, not rendering.
+    fn handle_mesh_export(
+        &self,
+        path_tenant: Option<&str>,
+        req: &HttpRequest,
+        query: &str,
+    ) -> HttpResponse {
+        if req.method != "GET" {
+            return HttpResponse::json(405, &serde_json::json!({ "error": "method not allowed" }));
+        }
+        if !self.mesh {
+            return HttpResponse::json(
+                404,
+                &serde_json::json!({ "error": "no mesh surface in this deployment" }),
+            );
+        }
+        let tenant = match self.select_tenant(path_tenant, req) {
+            Ok(t) => t,
+            Err(reason) => return outcome_response(ExecutionOutcome::Denied(reason)),
+        };
+        let after = match query_after(query) {
+            Ok(a) => a,
+            Err(e) => {
+                return outcome_response(ExecutionOutcome::Denied(DenyReason::SchemaInvalid(
+                    format!("mesh export query is not a valid export request: {e}"),
+                )))
+            }
+        };
+        let principal = match self.resolve_principal(req) {
+            None => return outcome_response(ExecutionOutcome::Denied(DenyReason::Unauthenticated)),
+            Some(p) => p,
+        };
+        if principal.bound_tenant.as_ref() != Some(&tenant) {
+            return outcome_response(ExecutionOutcome::Denied(
+                DenyReason::PrincipalBoundElsewhere,
+            ));
+        }
+        let exported = {
+            let kernel = self.kernel.lock().expect("kernel lock");
+            kernel.export_ops(&tenant, after)
+        };
+        match exported {
+            Ok(ops) => HttpResponse::json(
                 200,
-                &serde_json::to_value(&receipts).unwrap_or(serde_json::Value::Null),
+                &serde_json::to_value(&ops).unwrap_or(serde_json::Value::Null),
             ),
             Err(e) => HttpResponse::json(
                 503,
-                &serde_json::json!({ "error": format!("receipt export unavailable: {e:?}") }),
+                &serde_json::json!({ "error": format!("mesh export unavailable: {e:?}") }),
             ),
         }
+    }
+
+    /// One mesh import (follow-up 14):
+    /// `POST /t/{tenant}/mesh/import`, body a signed-operation
+    /// list in the CLI file exchange's projection.
+    ///
+    /// Every operation is fed to `Kernel::import_op` — Phase
+    /// 10's independent validation verbatim (idempotence,
+    /// tenant boundary, declared peer, signature, envelope
+    /// coherence, re-execution) — and the response carries
+    /// each op's verdict in the CLI's own verdict strings.
+    /// Verdicts are data and the status is 200; an `Unknown`
+    /// outcome (infrastructure failure — nothing was decided)
+    /// renders 503, the CLI's non-zero exit in transport
+    /// shape, with the re-import remedy safe by idempotence.
+    ///
+    /// Two transport gates narrow before the kernel is
+    /// touched, in the receipts idiom (stricter than the
+    /// kernel method, never wider): the caller must be a
+    /// principal bound to the route's tenant, and every
+    /// operation in the body must name that tenant — a body
+    /// carrying another tenant's operations is refused whole,
+    /// so a presenter cannot spend this route on a tenant
+    /// their credential does not belong to. The kernel would
+    /// answer a foreign op on its own terms; the route simply
+    /// does not carry it, exactly as the receipts route does
+    /// not carry another tenant's chain.
+    fn handle_mesh_import(
+        &self,
+        path_tenant: Option<&str>,
+        req: &HttpRequest,
+        now: i64,
+    ) -> HttpResponse {
+        if req.method != "POST" {
+            return HttpResponse::json(405, &serde_json::json!({ "error": "method not allowed" }));
+        }
+        if !self.mesh {
+            return HttpResponse::json(
+                404,
+                &serde_json::json!({ "error": "no mesh surface in this deployment" }),
+            );
+        }
+        let tenant = match self.select_tenant(path_tenant, req) {
+            Ok(t) => t,
+            Err(reason) => return outcome_response(ExecutionOutcome::Denied(reason)),
+        };
+        let ops: Vec<SignedOp> = match serde_json::from_slice(&req.body) {
+            Ok(o) => o,
+            Err(e) => {
+                return outcome_response(ExecutionOutcome::Denied(DenyReason::SchemaInvalid(
+                    format!("import body is not a signed-operation list projection: {e}"),
+                )))
+            }
+        };
+        if let Some(foreign) = ops.iter().find(|op| op.envelope.tenant != tenant) {
+            return outcome_response(ExecutionOutcome::Denied(DenyReason::SchemaInvalid(
+                format!(
+                    "operation {} names tenant {}, this route serves tenant {tenant}",
+                    foreign.op_id(),
+                    foreign.envelope.tenant
+                ),
+            )));
+        }
+        let principal = match self.resolve_principal(req) {
+            None => return outcome_response(ExecutionOutcome::Denied(DenyReason::Unauthenticated)),
+            Some(p) => p,
+        };
+        if principal.bound_tenant.as_ref() != Some(&tenant) {
+            return outcome_response(ExecutionOutcome::Denied(
+                DenyReason::PrincipalBoundElsewhere,
+            ));
+        }
+        let mut kernel = self.kernel.lock().expect("kernel lock");
+        let mut outcomes = Vec::with_capacity(ops.len());
+        let mut any_unknown = false;
+        for op in &ops {
+            let outcome = kernel.import_op(op, now);
+            if matches!(outcome, ImportOutcome::Unknown(_)) {
+                any_unknown = true;
+            }
+            outcomes.push(serde_json::json!({
+                "op_id": op.op_id(),
+                "verdict": import_verdict(&outcome),
+            }));
+        }
+        HttpResponse::json(
+            if any_unknown { 503 } else { 200 },
+            &serde_json::json!({ "outcomes": outcomes }),
+        )
     }
 
     fn handle_content(
@@ -459,8 +744,8 @@ impl<S: Repository + Send + 'static> Host<S> {
             Ok(t) => t,
             Err(reason) => return outcome_response(ExecutionOutcome::Denied(reason)),
         };
+        let principal = self.resolve_principal(req);
         let kernel = self.kernel.lock().expect("kernel lock");
-        let principal = self.resolve_principal(&kernel, req);
         // The read goes through the kernel's read question —
         // the host never touches the store for domain data.
         let outcome = kernel.published_content(
@@ -532,18 +817,19 @@ impl<S: Repository + Send + 'static> Host<S> {
                 )))
             }
         };
-        let (principal, effective) = {
+        // A tool invocation is a mutation-side act: no
+        // principal, no call — the kernel's own verdict type
+        // renders the refusal, as everywhere here. Resolution
+        // is startup state (follow-up 12), answered before the
+        // lock; the lock is taken only for the capability read
+        // and released before the mint, as it always was.
+        let principal = match self.resolve_principal(req) {
+            None => return outcome_response(ExecutionOutcome::Denied(DenyReason::Unauthenticated)),
+            Some(p) => p,
+        };
+        let effective = {
             let kernel = self.kernel.lock().expect("kernel lock");
-            // A tool invocation is a mutation-side act: no
-            // principal, no call — the kernel's own verdict
-            // type renders the refusal, as everywhere here.
-            let principal = match self.resolve_principal(&kernel, req) {
-                None => {
-                    return outcome_response(ExecutionOutcome::Denied(DenyReason::Unauthenticated))
-                }
-                Some(p) => p,
-            };
-            let effective = match kernel.effective_capabilities(&tenant, &principal.person_id) {
+            match kernel.effective_capabilities(&tenant, &principal.person_id) {
                 Ok(caps) => caps,
                 Err(e) => {
                     return HttpResponse::json(
@@ -553,8 +839,7 @@ impl<S: Repository + Send + 'static> Host<S> {
                         }),
                     )
                 }
-            };
-            (principal, effective)
+            }
         };
         let tool_req = ToolRequest {
             principal,
@@ -694,6 +979,40 @@ fn outcome_response(outcome: ExecutionOutcome) -> HttpResponse {
         status,
         &serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null),
     )
+}
+
+/// The mesh export's `after` cursor from a query string:
+/// the origin chain position to export after, 0 (everything)
+/// when the parameter is absent. A present-but-unparseable
+/// value is an error, never a silent 0 — a cursor the
+/// presenter did not mean must not widen the export.
+fn query_after(query: &str) -> Result<u64, String> {
+    for pair in query.split('&') {
+        if let Some(value) = pair.strip_prefix("after=") {
+            return value
+                .parse::<u64>()
+                .map_err(|_| format!("after={value} is not a chain position"));
+        }
+    }
+    Ok(0)
+}
+
+/// One import verdict rendered for the wire, in the CLI's
+/// own verdict strings (`civic mesh import` prints exactly
+/// these): the two projections of `Kernel::import_op` agree
+/// textually, so an operator reading either surface reads
+/// the same verdict. `ImportOutcome` has no serde
+/// projection of its own; this is the transport's, and it
+/// summarises nothing away — each variant's payload rides
+/// in the string the same way it rides in the CLI's output.
+fn import_verdict(outcome: &ImportOutcome) -> String {
+    match outcome {
+        ImportOutcome::Applied(_) => "Applied".to_string(),
+        ImportOutcome::AlreadyRecorded(v) => format!("AlreadyRecorded({v:?})"),
+        ImportOutcome::RejectedRemote { reason, .. } => format!("RejectedRemote({reason:?})"),
+        ImportOutcome::Conflicted { conflict, .. } => format!("Conflicted({conflict})"),
+        ImportOutcome::Unknown(why) => format!("Unknown({why:?})"),
+    }
 }
 
 /// Token comparison that does not short-circuit on the first

@@ -988,3 +988,143 @@ fn host_serves_the_slice_entry_over_a_real_socket() {
         "kernel denial over socket: {resp}"
     );
 }
+
+// ----------------------------------------------------------------
+// Follow-up 12: the lock-time reduction, raced. The receipts
+// handler snapshots the chain under the lock and serialises
+// after releasing it; principal resolution is startup state
+// and never takes the lock. What must not change, proven here
+// under concurrency: every export is a coherent snapshot — a
+// prefix of the tenant's final chain — every command executes
+// exactly once, and the bad-credential denial keeps its typed
+// verdict (and its receipt) while racing real work.
+// ----------------------------------------------------------------
+
+#[test]
+fn receipts_export_races_commands_and_stays_a_coherent_snapshot() {
+    let host = Arc::new(reference_host());
+    let cc = cute_city();
+    create_tenant(&host, &cc);
+
+    const WRITERS: usize = 4;
+    const PER_WRITER: usize = 20;
+    const EXPORTERS: usize = 2;
+    const PER_EXPORTER: usize = 20;
+    const DENIALS: usize = 20;
+
+    let mut handles = Vec::new();
+
+    // Writers: distinct persons, founder-created, all must
+    // execute exactly once.
+    for w in 0..WRITERS {
+        let host = Arc::clone(&host);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..PER_WRITER {
+                let (_, outcome) = post_command(
+                    &host,
+                    &cute_city(),
+                    Some(FOUNDER),
+                    &Command::CreatePerson {
+                        tenant: TenantId::new("cute-city"),
+                        person: PersonId::new(format!("racer-{w}-{i}")),
+                        display_name: format!("Racer {w} {i}"),
+                    },
+                );
+                expect_executed(&outcome, "raced create person");
+            }
+        }));
+    }
+
+    // Exporters: every snapshot taken mid-race must be a
+    // tenant-pure, seq-ordered prefix of the final chain.
+    let snapshots = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for _ in 0..EXPORTERS {
+        let host = Arc::clone(&host);
+        let snapshots = Arc::clone(&snapshots);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..PER_EXPORTER {
+                let (status, export) = get_receipts(&host, &cute_city(), FOUNDER);
+                assert_eq!(status, 200, "raced export status");
+                assert!(
+                    export
+                        .iter()
+                        .all(|r| r.tenant == TenantId::new("cute-city")),
+                    "export is tenant-pure"
+                );
+                assert!(
+                    export.windows(2).all(|p| p[0].seq < p[1].seq),
+                    "export is in chain order"
+                );
+                snapshots.lock().expect("snapshot lock").push(export);
+            }
+        }));
+    }
+
+    // The denial path, racing: a bogus credential is denied
+    // Unauthenticated, receipted, every time — resolution
+    // being lock-free changed the queueing, not the verdict.
+    {
+        let host = Arc::clone(&host);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..DENIALS {
+                let path = "/t/cute-city/commands".to_string();
+                let cmd = Command::CreatePerson {
+                    tenant: TenantId::new("cute-city"),
+                    person: PersonId::new(format!("mallory-{i}")),
+                    display_name: "Mallory".to_string(),
+                };
+                let resp = host.handle(
+                    &request(
+                        "POST",
+                        &path,
+                        Some("tok-bogus"),
+                        None,
+                        serde_json::to_vec(&cmd).expect("command serializes"),
+                    ),
+                    NOW,
+                );
+                assert_eq!(resp.status, 403, "raced denial status");
+                let outcome: ExecutionOutcome =
+                    serde_json::from_slice(&resp.body).expect("denial projection");
+                assert!(
+                    matches!(
+                        outcome,
+                        ExecutionOutcome::Denied(DenyReason::Unauthenticated)
+                    ),
+                    "raced denial verdict: {outcome:?}"
+                );
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("racer thread");
+    }
+
+    // Chain accounting closes exactly: tenant + writers'
+    // persons + receipted denials, nothing lost or doubled.
+    let expected = 1 + WRITERS * PER_WRITER + DENIALS;
+    let full = host.kernel_receipts();
+    assert_eq!(verify_chain(&full), Ok(expected as u64), "final chain");
+    let (status, final_export) = get_receipts(&host, &cc, FOUNDER);
+    assert_eq!(status, 200);
+    assert_eq!(final_export.len(), expected, "final export length");
+    assert_eq!(
+        verify_tenant_export(&full, &final_export, &TenantId::new("cute-city")),
+        Ok(expected as u64),
+        "final export verifies"
+    );
+    // Every mid-race snapshot is a prefix of the final chain:
+    // the snapshot semantics survived the serialisation moving
+    // outside the lock.
+    let snapshots = snapshots.lock().expect("snapshot lock");
+    assert_eq!(snapshots.len(), EXPORTERS * PER_EXPORTER);
+    for snap in snapshots.iter() {
+        assert!(
+            final_export.starts_with(snap),
+            "snapshot of {} receipts is a prefix of the final {}",
+            snap.len(),
+            final_export.len()
+        );
+    }
+}

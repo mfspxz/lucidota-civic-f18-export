@@ -45,7 +45,14 @@
 //!   create a person).
 //! - `civic serve` runs the deployment: the host binary's
 //!   shape (open log, `Host::start`, serve) pointed at a
-//!   deployment directory instead of loose paths.
+//!   deployment directory instead of loose paths. A
+//!   deployment with a mesh identity serves as that node
+//!   (`Host::start_with_mesh`): the identity in `mesh.json`
+//!   is bound, the peer declarations on record stand, and
+//!   the host's mesh surface exchanges signed operations
+//!   with whoever presents them — the file exchange's
+//!   discipline (`Kernel::import_op` re-execution) over
+//!   HTTP instead of over carried files (follow-up 14).
 //! - `civic mesh …` is §27's optional infrastructure over
 //!   Phase 10's mesh, in the same projection idiom:
 //!   `mesh enable` provisions the deployment's node signing
@@ -1159,10 +1166,41 @@ fn cmd_serve(dir: &Path) -> Result<(), String> {
     let bind_addr = config.bind_addr.clone();
     let store =
         AppendLogStore::open(dir.join(&meta.log)).map_err(|e| format!("cannot open log: {e:?}"))?;
-    let host = Host::start(store, config).map_err(|e| format!("refusing to start: {e:?}"))?;
+    // Mesh (follow-up 14): a deployment holding a mesh
+    // identity serves AS that node — the identity is bound
+    // into the kernel, the peer declarations already on
+    // record in the log stand (serve provisions none), and
+    // the host gains the mesh exchange surface. A `mesh.json`
+    // that exists but does not read refuses the start: a
+    // deployment that believes it is a node but cannot sign
+    // must not silently serve as a lesser thing (F-02's
+    // shape at this boundary, again).
+    let mesh_node = if dir.join(MESH_FILE).exists() {
+        let mesh = read_mesh(dir)?;
+        let identity = mesh_identity(&mesh)?;
+        Some((mesh.node.clone(), identity))
+    } else {
+        None
+    };
+    let host = match mesh_node {
+        Some((node, identity)) => {
+            let host = Host::start_with_mesh(store, config, identity)
+                .map_err(|e| format!("refusing to start: {e:?}"))?;
+            println!(
+                "civic serving tenant {} on {bind_addr} (mesh node {node})",
+                meta.tenant
+            );
+            host
+        }
+        None => {
+            let host =
+                Host::start(store, config).map_err(|e| format!("refusing to start: {e:?}"))?;
+            println!("civic serving tenant {} on {bind_addr}", meta.tenant);
+            host
+        }
+    };
     let listener =
         TcpListener::bind(&bind_addr).map_err(|e| format!("cannot bind {bind_addr}: {e}"))?;
-    println!("civic serving tenant {} on {bind_addr}", meta.tenant);
     Arc::new(host)
         .serve(listener)
         .map_err(|e| format!("serve failed: {e}"))
