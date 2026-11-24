@@ -62,6 +62,8 @@ id_type!(FileGrantId);
 id_type!(MessageId);
 id_type!(NotificationPreferenceId);
 id_type!(OutboxEntryId);
+id_type!(ContentDocumentId);
+id_type!(ContentRevisionId);
 
 /// Revision of a tenant-scoped entity. Starts at 1 on creation and
 /// increments by exactly 1 per committed mutation. Every mutation

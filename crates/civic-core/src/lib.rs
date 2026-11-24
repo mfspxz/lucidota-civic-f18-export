@@ -9,6 +9,7 @@
 
 pub mod capability;
 pub mod command;
+pub mod content;
 pub mod domain;
 pub mod events;
 pub mod forms;
@@ -28,6 +29,10 @@ pub use capability::{
     SubjectScope,
 };
 pub use command::{Command, Request};
+pub use content::{
+    content_revision_id, validate_sections, ContentDocument, ContentRevision, ContentSection,
+    PublicationState,
+};
 pub use domain::{
     Assignment, AssignmentState, Dependency, DependencyKind, Milestone, MilestoneState,
     Organization, Project, WorkOrder, WorkOrderState,
@@ -42,11 +47,11 @@ pub use forms::{
     FormFieldDefinition, FormRevision, ReviewDecision, Submission, SubmissionState,
 };
 pub use id::{
-    AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
-    FormRevisionId, InventoryObservationId, MembershipId, MessageId, MilestoneId,
-    NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId, PersonId, PlaceId,
-    ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId,
-    Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
+    AssignmentId, ContentDocumentId, ContentRevisionId, DependencyId, EventId, FileGrantId,
+    FileReferenceId, FormDefinitionId, FormRevisionId, InventoryObservationId, MembershipId,
+    MessageId, MilestoneId, NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId,
+    PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId,
+    ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 pub use identity::{AuthenticatedPrincipal, IdentityAssurance, IdentityBinding, Person};
 pub use kernel::{BindError, Kernel};
