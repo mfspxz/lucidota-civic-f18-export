@@ -53,7 +53,7 @@ use civic_core::{
     AuthenticatedPrincipal, BindError, Command, ContentDocumentId, DenyReason, ExecutionOutcome,
     IdentityBinding, Kernel, ReadOutcome, Receipt, Repository, Request, TenantId,
 };
-use civic_store::MemoryStore;
+use civic_store::{AppendLogStore, MemoryStore};
 use http::{HttpRequest, HttpResponse};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -458,6 +458,18 @@ impl<S: Repository + Send + 'static> Host<S> {
 impl Host<MemoryStore> {
     /// Byte digest of the underlying store — the ST-01 style
     /// "nothing changed" witness for tests.
+    pub fn store_digest(&self) -> String {
+        let kernel = self.kernel.lock().expect("kernel lock");
+        kernel.store().digest()
+    }
+}
+
+impl Host<AppendLogStore> {
+    /// Byte digest of the underlying store, for the local
+    /// deployment (Phase 9): the restart tests compare the
+    /// live digest against a fresh replay of the log file —
+    /// the digest is the witness that replay reproduced the
+    /// state exactly.
     pub fn store_digest(&self) -> String {
         let kernel = self.kernel.lock().expect("kernel lock");
         kernel.store().digest()
