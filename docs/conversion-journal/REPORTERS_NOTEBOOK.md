@@ -1393,3 +1393,15 @@ uncommitted civic.rs diff as follow-up 17's by
 content rather than mtime, ran the gates on a clean
 export of HEAD + the test (fmt clean, clippy clean,
 172/172), and wrote this record.
+
+Follow-up 16 pinned the two clocks. The binding published
+a grant expiry it recomputed from a second read of the
+host's wall clock — an estimate wearing the token's
+authority. Now the reported expiry is the token's own
+signed `exp`, read back from the issued token: civic time
+decides whether a grant may be minted and for how long;
+the wall clock alone decides when it dies, and the token
+is the only statement of that instant anyone quotes.
+Proven with the clocks a million seconds apart in both
+directions, and at the boundary: a held grant dies on the
+wall clock while its civic frame still permits.
