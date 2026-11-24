@@ -698,17 +698,13 @@ impl Command {
                 }
             }
             Command::FulfilCommitment {
-                tenant,
-                commitment,
-                ..
+                tenant, commitment, ..
             } => {
                 non_empty("tenant id", tenant.as_str())?;
                 non_empty("commitment id", commitment.as_str())?;
             }
             Command::CancelCommitment {
-                tenant,
-                commitment,
-                ..
+                tenant, commitment, ..
             } => {
                 non_empty("tenant id", tenant.as_str())?;
                 non_empty("commitment id", commitment.as_str())?;

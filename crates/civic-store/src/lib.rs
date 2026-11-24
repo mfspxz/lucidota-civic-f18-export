@@ -29,11 +29,10 @@ use civic_core::resources::{
 };
 use civic_core::store::{
     AssignmentStore, DependencyStore, EventStore, GrantStore, IdentityBindingStore,
-    InventoryObservationStore, MembershipStore, MilestoneStore, OccurrenceStore,
-    OrganizationStore, PersonStore, PlaceStore, ProjectStore, ReceiptStore, Repository,
-    ReservationStore, ResourceCommitmentStore, ResourceNeedStore, ResourceOfferStore,
-    ResourceStore, RoleStore, ScheduleStore, StoreCapabilities, StoreError, TenantStore,
-    WorkOrderStore,
+    InventoryObservationStore, MembershipStore, MilestoneStore, OccurrenceStore, OrganizationStore,
+    PersonStore, PlaceStore, ProjectStore, ReceiptStore, Repository, ReservationStore,
+    ResourceCommitmentStore, ResourceNeedStore, ResourceOfferStore, ResourceStore, RoleStore,
+    ScheduleStore, StoreCapabilities, StoreError, TenantStore, WorkOrderStore,
 };
 use civic_core::tenant::Tenant;
 use sha2::{Digest, Sha256};
@@ -814,10 +813,7 @@ impl ResourceCommitmentStore for MemoryStore {
     ) -> Result<Option<ResourceCommitment>, StoreError> {
         Ok(self.commitments.get(&key(tenant, id.as_str())).cloned())
     }
-    fn locate_commitment(
-        &self,
-        id: &ResourceCommitmentId,
-    ) -> Result<Option<TenantId>, StoreError> {
+    fn locate_commitment(&self, id: &ResourceCommitmentId) -> Result<Option<TenantId>, StoreError> {
         Ok(self
             .commitments
             .values()
@@ -1655,10 +1651,7 @@ impl ResourceCommitmentStore for AppendLogStore {
     ) -> Result<Option<ResourceCommitment>, StoreError> {
         self.inner.get_commitment(tenant, id)
     }
-    fn locate_commitment(
-        &self,
-        id: &ResourceCommitmentId,
-    ) -> Result<Option<TenantId>, StoreError> {
+    fn locate_commitment(&self, id: &ResourceCommitmentId) -> Result<Option<TenantId>, StoreError> {
         self.inner.locate_commitment(id)
     }
     fn commitments_for_offer(

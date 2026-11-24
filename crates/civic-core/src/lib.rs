@@ -36,19 +36,19 @@ pub use events::{
 };
 pub use id::{
     AssignmentId, DependencyId, EventId, InventoryObservationId, MembershipId, MilestoneId,
-    OccurrenceId, OrganizationId, PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId,
-    ResourceId, ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, TenantId,
-    WorkOrderId,
+    OccurrenceId, OrganizationId, PersonId, PlaceId, ProjectId, ReservationId,
+    ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId, Revision, RoleId,
+    ScheduleId, TenantId, WorkOrderId,
 };
 pub use identity::{AuthenticatedPrincipal, IdentityAssurance, IdentityBinding, Person};
 pub use kernel::{BindError, Kernel};
 pub use policy::TenantPolicy;
+pub use receipt::{
+    verify_chain, verify_chain_jsonl, verify_tenant_export, Receipt, ReceiptDraft, ReceiptEvent,
+};
 pub use resources::{
     committed_quantity, fulfilled_quantity, CommitmentState, InventoryObservation, Resource,
     ResourceCommitment, ResourceNeed, ResourceOffer,
-};
-pub use receipt::{
-    verify_chain, verify_chain_jsonl, verify_tenant_export, Receipt, ReceiptDraft, ReceiptEvent,
 };
 pub use store::Repository;
 pub use tenant::{RoleDefinition, Tenant, TenantBoundary, TenantConfiguration, TenantContext};

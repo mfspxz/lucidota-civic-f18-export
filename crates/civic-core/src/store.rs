@@ -374,10 +374,7 @@ pub trait ResourceCommitmentStore {
         tenant: &TenantId,
         id: &ResourceCommitmentId,
     ) -> Result<Option<ResourceCommitment>, StoreError>;
-    fn locate_commitment(
-        &self,
-        id: &ResourceCommitmentId,
-    ) -> Result<Option<TenantId>, StoreError>;
+    fn locate_commitment(&self, id: &ResourceCommitmentId) -> Result<Option<TenantId>, StoreError>;
     /// Every commitment ever created against one offer in this
     /// tenant, cancelled ones included: the record of who
     /// claimed what is part of the offer's history.
