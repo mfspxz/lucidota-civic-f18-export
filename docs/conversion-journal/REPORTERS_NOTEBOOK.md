@@ -1524,3 +1524,37 @@ digest compared across a rebind (Phase 10's lesson,
 re-learned), and an unpair that opened the kernel
 before refusing. Journal: followup-peer-revocation.md;
 receipts f17-001…f17-003.
+
+## Follow-up — the hosted skin route: the page, served (2026-11-24)
+
+Follow-up 11 rendered the Cute City page inside a
+fixture and named the remaining step in its own
+verdict: a host route that serves the page from a
+reader's projection. That route exists now —
+`GET /t/{tenant}/skin`, committed as `9344588` —
+and it borrows everything it stands on. Its gates
+are the receipts export's gates, a principal bound
+to the route's tenant answered from startup
+resolution before the lock; the projection is
+computed as that reader through the ReadView; the
+two snapshots are taken under the lock and the
+skin renders outside it, so the renderer's
+no-authority fence — a crate that depends only on
+the projection crate — survives being served.
+Stream curation is deployment configuration, and
+the read appends nothing: the E2E renders twice,
+byte-identical, with the receipt count unmoved,
+and refuses POST at 405. This entry is written by
+the record-completion lane: the original lane
+committed the code and its scoped gates (serve_skin
+2/2, every scoped group exit 0; its clippy reds
+were sibling lanes' lints, since fixed) and ended
+before the journal existed — consolidation 60
+found the debt, and this lane paid it from the
+lane's own logs, claiming nothing the logs do not
+carry (the clean-export log records fmt and clippy
+at exit 0 and no test verdict; this lane's two
+re-run attempts were blocked by follow-up 20's
+in-flight harness and are recorded as no verdict).
+Journal: followup-hosted-skin.md; receipts
+f15-001…f15-003.
