@@ -150,6 +150,27 @@ pub enum ReceiptEvent {
     /// withdrawn — PendingSync (or Conflicted) -> LocalOnly.
     /// The detail records the entity kind and the transition.
     SyncWithdrawn,
+    /// Phase 10: a remote operation was rejected at the mesh
+    /// boundary — bad signature, undeclared peer, incoherent
+    /// envelope, op-id collision, or a non-replicable command.
+    /// (Authorization re-check failures during re-execution
+    /// are receipted by the pipeline itself as
+    /// `AuthorizationDenied`, with the origin named in the
+    /// detail.) The detail records the origin, the op's chain
+    /// position, and the reason. Nothing was applied.
+    RemoteOperationRejected,
+    /// Phase 10: a remote operation was valid and authorized
+    /// but diverged from local state; the divergence was
+    /// preserved as a conflict record instead of applied.
+    /// The detail records the conflict id, the entity, and
+    /// the origin. Both versions survive.
+    RemoteConflictDetected,
+    /// Phase 10: a preserved conflict was resolved by an
+    /// explicit command. The detail records the conflict id,
+    /// the entity, and which version won. The conflict record
+    /// itself is retained, resolved — resolution is a state
+    /// of the record, not its deletion.
+    ConflictResolved,
     /// An authorized-context command was denied. Carries the reason
     /// in the receipt's `detail`.
     AuthorizationDenied,

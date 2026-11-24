@@ -7,4 +7,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 hex = "0.4"
+# Phase 10: Ed25519 signatures for mesh operations. The estate's
+# signature primitive (ref-keystore, ref-verified-context and the
+# proof-ledger's WSIG all use ed25519-dalek 2); already in the
+# local registry cache. Hand-rolled crypto is forbidden; this is
+# the minimal well-known crate for the job.
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+# Mirrors ref-keystore's dependency shape for key generation.
+rand_core = { version = "0.6", features = ["getrandom"] }
 organelle-manifest = { path = "../organelles/crates/organelle-manifest" }

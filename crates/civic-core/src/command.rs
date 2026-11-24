@@ -481,6 +481,28 @@ pub enum Command {
         entity_kind: crate::sync::SyncEntityKind,
         entity_id: String,
     },
+    ResolveConflict {
+        tenant: TenantId,
+        /// The preserved conflict this resolution decides
+        /// (Phase 10). Naming it is the point: a resolution is
+        /// an act *about a specific recorded divergence*, not
+        /// a general "accept remote state" switch.
+        conflict: crate::mesh::ConflictId,
+        /// Which version stands. `Local`: the local entity is
+        /// untouched and the remote operation is superseded.
+        /// `Remote`: the preserved remote command is
+        /// re-executed against current local state — its
+        /// expected revision translated to the entity's
+        /// current revision, its authority re-checked by the
+        /// full pipeline at resolution time — and only if it
+        /// executes is the conflict resolved in its favour.
+        winner: crate::mesh::ConflictWinner,
+        /// The conflict record's revision as the resolver read
+        /// it. Two resolvers racing one conflict produce one
+        /// resolution and one typed Conflict, like every other
+        /// revisioned entity (ST-06).
+        expected_revision: Revision,
+    },
 }
 
 /// The capability a command requires: `(action, object_type)`.
@@ -554,6 +576,9 @@ pub const KNOWN_ACTIONS: &[(&str, &str)] = &[
     ("content.review", "ContentDocument"),
     ("sync.queue", "SyncRecord"),
     ("sync.withdraw", "SyncRecord"),
+    // Phase 10: the authority to resolve a preserved mesh
+    // conflict. Object type is the conflict record itself.
+    ("sync.resolve", "SyncConflict"),
 ];
 
 pub fn object_type_for_action(action: &str) -> Option<&'static str> {
@@ -611,7 +636,8 @@ impl Command {
             | Command::PublishDocument { tenant, .. }
             | Command::WithdrawDocument { tenant, .. }
             | Command::QueueForSync { tenant, .. }
-            | Command::WithdrawFromSync { tenant, .. } => tenant,
+            | Command::WithdrawFromSync { tenant, .. }
+            | Command::ResolveConflict { tenant, .. } => tenant,
         }
     }
 
@@ -666,6 +692,7 @@ impl Command {
             Command::WithdrawDocument { .. } => ("content.withdraw", "ContentDocument"),
             Command::QueueForSync { .. } => ("sync.queue", "SyncRecord"),
             Command::WithdrawFromSync { .. } => ("sync.withdraw", "SyncRecord"),
+            Command::ResolveConflict { .. } => ("sync.resolve", "SyncConflict"),
         };
         RequiredCapability {
             action,
@@ -1274,6 +1301,12 @@ impl Command {
             } => {
                 non_empty("tenant id", tenant.as_str())?;
                 non_empty("sync target entity id", entity_id)?;
+            }
+            Command::ResolveConflict {
+                tenant, conflict, ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("conflict id", conflict.as_str())?;
             }
         }
         Ok(())

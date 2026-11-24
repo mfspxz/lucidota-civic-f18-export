@@ -40,6 +40,12 @@ use crate::id::{
     ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 use crate::identity::AuthenticatedPrincipal;
+use crate::mesh::{
+    command_entity, command_expected_revision, replicable_command, translate_expected_revision,
+    AppliedOpRecord, ConflictRecord, ConflictState, ConflictWinner, ImportOutcome,
+    MeshError, NodeIdentity, OpEnvelope, OpRecord, PeerDeclaration, RecordedVerdict,
+    RejectionReason, SignedOp,
+};
 use crate::messaging::{
     delivery_decision, Message, NotificationPreference, OutboxEntry, OutboxState,
     SuppressionDecision, SuppressionReason,
@@ -67,6 +73,11 @@ pub enum BindError {
     RevisionsNotChecked,
     /// Bootstrap grants could not be recorded.
     StoreUnavailable(String),
+    /// A peer declaration at bind disagrees with the record
+    /// already held for that (tenant, node) — re-keying a peer
+    /// is a new trust decision, not a configuration update
+    /// (Phase 10).
+    PeerDisagreement(String),
 }
 
 /// A failed read precondition, before any payload exists: the
@@ -101,6 +112,22 @@ enum EntityPresence {
 
 pub struct Kernel<S: Repository> {
     store: S,
+    /// This node's mesh signing identity, when the deployment
+    /// meshes (Phase 10). Deployment secret material: held in
+    /// memory only, never stored, never serialised. A kernel
+    /// without one can still *receive* operations (validation
+    /// needs only the peers' public keys) but cannot originate
+    /// signed ones.
+    node: Option<NodeIdentity>,
+    /// Provenance of the import currently being executed, if
+    /// any: while `import_op` re-executes a remote command,
+    /// this carries the preformatted `mesh_origin=…` string
+    /// that `executed`/`deny_receipted` prefix onto receipt
+    /// details, and its presence suppresses the op-log hook
+    /// (an imported act is the *origin's* operation, not a
+    /// new local one — transitive re-export under a second
+    /// origin would mint a second identity for the same act).
+    import_origin: Option<String>,
 }
 
 impl<S: Repository> Kernel<S> {
@@ -111,6 +138,24 @@ impl<S: Repository> Kernel<S> {
     /// recorded here — deployment is the only source of grants
     /// outside authorised commands.
     pub fn bind(store: S, bootstrap_grants: Vec<CapabilityGrant>) -> Result<Self, BindError> {
+        Self::bind_mesh(store, bootstrap_grants, None, Vec::new())
+    }
+
+    /// Bind with mesh state (Phase 10): the node's signing
+    /// identity and its peer declarations. Peers are recorded
+    /// like bootstrap grants — deployment is their only source
+    /// — with the provisioning discipline the host taught in
+    /// Phase 9: a declaration already on record must agree
+    /// byte-for-byte, or the bind refuses. A node identity is
+    /// NOT recorded: its public half reaches other nodes as
+    /// *their* peer declarations, and its secret half never
+    /// leaves this process.
+    pub fn bind_mesh(
+        store: S,
+        bootstrap_grants: Vec<CapabilityGrant>,
+        node: Option<NodeIdentity>,
+        peers: Vec<PeerDeclaration>,
+    ) -> Result<Self, BindError> {
         let caps = store.capabilities();
         if !caps.tenant_fenced {
             return Err(BindError::UnfencedStorage);
@@ -118,14 +163,39 @@ impl<S: Repository> Kernel<S> {
         if !caps.revision_checked_commits {
             return Err(BindError::RevisionsNotChecked);
         }
-        let mut kernel = Self { store };
+        let mut kernel = Self {
+            store,
+            node,
+            import_origin: None,
+        };
         for grant in bootstrap_grants {
             kernel
                 .store
                 .add_grant(grant)
                 .map_err(|e| BindError::StoreUnavailable(format!("{e:?}")))?;
         }
+        for peer in peers {
+            match kernel.store.get_peer(&peer.tenant, &peer.node) {
+                Ok(Some(existing)) if existing == peer => {}
+                Ok(Some(_)) => {
+                    return Err(BindError::PeerDisagreement(format!(
+                        "peer {} for tenant {} is already declared with a different key",
+                        peer.node, peer.tenant
+                    )))
+                }
+                Ok(None) => kernel
+                    .store
+                    .record_peer(peer)
+                    .map_err(|e| BindError::StoreUnavailable(format!("{e:?}")))?,
+                Err(e) => return Err(BindError::StoreUnavailable(format!("{e:?}"))),
+            }
+        }
         Ok(kernel)
+    }
+
+    /// This node's mesh name, when it has a signing identity.
+    pub fn node_id(&self) -> Option<crate::mesh::NodeId> {
+        self.node.as_ref().map(|n| n.node.clone())
     }
 
     pub fn store(&self) -> &S {
@@ -722,7 +792,47 @@ impl<S: Repository> Kernel<S> {
     }
 
     /// Execute one typed command through the pipeline.
+    ///
+    /// The wrapper carries Phase 10's op-log hook: every
+    /// executed, replicable command is recorded as an
+    /// exportable operation at the moment it executes (§12's
+    /// operation record), so a meshing node can offer its
+    /// history to peers. The hook is best-effort in the
+    /// `deny_receipted` sense — the act already happened and
+    /// is receipted; a failed op record means the act does
+    /// not replicate, which the export surface shows honestly
+    /// as absence. Two suppressions, both deliberate: commands
+    /// executed *under an import* are the origin's operations,
+    /// not new local ones; and non-replicable commands
+    /// (tenant provisioning, sync bookkeeping, conflict
+    /// resolution) are local acts by definition — a
+    /// resolution's inner re-execution passes through here as
+    /// an ordinary command and IS recorded, which is how a
+    /// resolution propagates.
     pub fn execute(&mut self, req: &Request, now: i64) -> ExecutionOutcome {
+        let outcome = self.execute_pipeline(req, now);
+        if self.import_origin.is_none() {
+            if let ExecutionOutcome::Executed(receipt) = &outcome {
+                if replicable_command(&req.command) {
+                    if let Some(principal) = &req.principal {
+                        let record = OpRecord {
+                            tenant: receipt.tenant.clone(),
+                            receipt_seq: receipt.seq,
+                            receipt_id: receipt.id.clone(),
+                            principal: principal.clone(),
+                            command: req.command.clone(),
+                        };
+                        let _ = self.store.record_op(record);
+                    }
+                }
+            }
+        }
+        outcome
+    }
+
+    /// The pipeline itself (stages 1–8). `execute` wraps it
+    /// with the op-log hook; nothing else calls this directly.
+    fn execute_pipeline(&mut self, req: &Request, now: i64) -> ExecutionOutcome {
         if let Command::CreateTenant { .. } = &req.command {
             return self.execute_create_tenant(req, now);
         }
@@ -3949,6 +4059,124 @@ impl<S: Repository> Kernel<S> {
                 ReceiptEvent::SyncWithdrawn,
                 now,
             ),
+            Command::ResolveConflict {
+                conflict,
+                winner,
+                expected_revision,
+                ..
+            } => {
+                let record: ConflictRecord = load!(
+                    self.store.get_conflict(tenant_id, conflict),
+                    self.store.locate_conflict(conflict),
+                    format!("conflict {conflict}")
+                );
+                if record.state != ConflictState::Open {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("conflict {conflict}"),
+                            detail: "conflict is already resolved".to_string(),
+                        },
+                        now,
+                    );
+                }
+                if record.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("conflict {conflict}"),
+                        expected: expected_revision.0,
+                        actual: record.revision.0,
+                    });
+                }
+                if *winner == ConflictWinner::Remote {
+                    // The remote side wins by RE-EXECUTION, not
+                    // by transplant: the preserved command runs
+                    // the full pipeline again, as its origin
+                    // principal, with its expected revision
+                    // translated to the entity's current local
+                    // revision. Authority is re-checked at
+                    // resolution time; if the command no longer
+                    // executes (the seat was not freed, the
+                    // state moved on), the resolution is denied
+                    // with that outcome and the conflict stays
+                    // open — a resolver composes ordinary
+                    // commands first (cancel the local hold,
+                    // then resolve), which is the machinery
+                    // working as designed, not a special case.
+                    let mut inner = record.command.clone();
+                    match self.entity_revision(
+                        tenant_id,
+                        record.entity_kind,
+                        &record.entity_id,
+                    ) {
+                        Ok(Some(current)) => {
+                            translate_expected_revision(&mut inner, current)
+                        }
+                        Ok(None) => {}
+                        Err(e) => return self.unknown_store(e),
+                    }
+                    let inner_req = Request {
+                        tenant: Some(tenant_id.clone()),
+                        principal: Some(record.principal.clone()),
+                        command: inner,
+                    };
+                    match self.execute(&inner_req, now) {
+                        ExecutionOutcome::Executed(_) => {}
+                        other => return other,
+                    }
+                }
+                let mut resolved = record.clone();
+                resolved.state = ConflictState::Resolved {
+                    winner: *winner,
+                    resolved_by: principal.person_id.clone(),
+                    resolved_at: now,
+                };
+                resolved.revision = record.revision.next();
+                let new_rev = resolved.revision.0;
+                if let Err(e) =
+                    self.store
+                        .commit_conflict(Some(*expected_revision), resolved)
+                {
+                    return self.map_store_error(e, "conflict");
+                }
+                // The entity's posture leaves Conflicted along
+                // the table's edge: the resolution is offered
+                // (PendingSync) — what the peer does with it is
+                // the next sync's business.
+                if let Ok(Some(sync)) = self.store.get_sync_record(
+                    tenant_id,
+                    record.entity_kind,
+                    &record.entity_id,
+                ) {
+                    if sync.state == SyncState::Conflicted {
+                        let moved = SyncRecord {
+                            state: SyncState::PendingSync,
+                            revision: sync.revision.next(),
+                            ..sync.clone()
+                        };
+                        let _ = self
+                            .store
+                            .commit_sync_record(Some(sync.revision), moved);
+                    }
+                }
+                self.executed(
+                    ReceiptEvent::ConflictResolved,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    conflict.as_str(),
+                    new_rev,
+                    now,
+                    &format!(
+                        "kind={} entity={} winner={winner:?} origin={} origin_seq={}",
+                        record.entity_kind.name(),
+                        record.entity_id,
+                        record.origin,
+                        record.origin_seq
+                    ),
+                )
+            }
             Command::CreateTenant { .. } => {
                 unreachable!("CreateTenant handled by its own path")
             }
@@ -4044,6 +4272,510 @@ impl<S: Repository> Kernel<S> {
         )
     }
 
+    // ------------------------------------------------------------
+    // Mesh replication (Phase 10, mission §§11–12).
+    //
+    // Export reads the op log the `execute` wrapper maintains;
+    // import validates a signed operation independently and
+    // re-executes its command through the ONE pipeline. There
+    // is no mesh mutation path: an applied op is an ordinary
+    // execution whose receipts name their origin, a rejected
+    // op is a recorded verdict, and a divergent op is a
+    // preserved conflict. See `mesh.rs` for the model.
+    // ------------------------------------------------------------
+
+    /// Export this node's signed operations for one tenant
+    /// after the given origin chain position, in chain order —
+    /// the offer a peer sync transmits. Signing happens here,
+    /// at read time, over envelopes assembled from committed
+    /// records (op log + receipt chain); the records are the
+    /// history, the signature is recomputed from them, so an
+    /// export can be re-derived by anyone holding the log and
+    /// verified by anyone holding the public key.
+    pub fn export_ops(
+        &self,
+        tenant: &TenantId,
+        after_seq: u64,
+    ) -> Result<Vec<SignedOp>, MeshError> {
+        let identity = self.node.as_ref().ok_or(MeshError::NoNodeIdentity)?;
+        let records = self
+            .store
+            .ops_after(tenant, after_seq)
+            .map_err(|e| MeshError::StoreUnavailable(format!("{e:?}")))?;
+        let receipts = self
+            .store
+            .receipts()
+            .map_err(|e| MeshError::StoreUnavailable(format!("{e:?}")))?;
+        let mut ops = Vec::new();
+        for record in records {
+            let receipt = receipts
+                .iter()
+                .find(|r| r.seq == record.receipt_seq && r.id == record.receipt_id)
+                .ok_or_else(|| {
+                    MeshError::StoreUnavailable(format!(
+                        "op record at origin seq {} names receipt {}, which is not on the chain",
+                        record.receipt_seq, record.receipt_id
+                    ))
+                })?;
+            let envelope = OpEnvelope {
+                origin: identity.node.clone(),
+                tenant: tenant.clone(),
+                origin_seq: record.receipt_seq,
+                principal: record.principal.clone(),
+                command: record.command.clone(),
+                receipt: receipt.clone(),
+            };
+            ops.push(SignedOp::sign(identity, envelope));
+        }
+        Ok(ops)
+    }
+
+    /// Import one signed remote operation. Validation order is
+    /// §11's list, cheapest and most damning first:
+    ///
+    /// 1. idempotence — a recorded verdict stands; the same
+    ///    op id with a different digest is an equivocation
+    ///    and is rejected without touching the first record;
+    /// 2. tenant boundary — the receiver must host the tenant
+    ///    (no chain exists to receipt under otherwise, the
+    ///    ST-01 construction from 008);
+    /// 3. origin authority — the origin must be a declared
+    ///    peer *for this tenant*;
+    /// 4. signature — Ed25519 against the declared key;
+    /// 5. envelope coherence — the parts must agree, and the
+    ///    command must be one replication carries;
+    /// 6. re-execution — the command runs the ordinary
+    ///    pipeline as the origin principal, against THIS
+    ///    node's state: schema, capability, policy, revision
+    ///    ancestry, state transition are all re-decided here.
+    ///
+    /// Step 6's outcome classifies the verdict: executed →
+    /// Applied; authorization-class denial or boundary
+    /// violation → RejectedRemote; revision conflict or a
+    /// state-class denial (capacity, lifecycle, quantity,
+    /// already-exists) → the divergence is preserved as a
+    /// Conflicted record, never silently honoured and never
+    /// silently dropped.
+    pub fn import_op(&mut self, op: &SignedOp, now: i64) -> ImportOutcome {
+        let env = &op.envelope;
+        let tenant = env.tenant.clone();
+        // 1. Idempotence / equivocation.
+        match self.store.get_applied(&op.op_id()) {
+            Ok(Some(record)) => {
+                if record.digest == op.digest() {
+                    return ImportOutcome::AlreadyRecorded(record.verdict);
+                }
+                return self.record_rejection(
+                    op,
+                    RejectionReason::OpIdCollision,
+                    now,
+                    false,
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        }
+        // 2. Tenant boundary.
+        match self.store.get_tenant(&tenant) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return ImportOutcome::RejectedRemote {
+                    reason: RejectionReason::UnknownTenant,
+                    receipt: None,
+                }
+            }
+            Err(e) => {
+                return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        }
+        // 3. Origin authority.
+        let peer = match self.store.get_peer(&tenant, &env.origin) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                return self.record_rejection(op, RejectionReason::UndeclaredPeer, now, true)
+            }
+            Err(e) => {
+                return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        };
+        // 4. Signature.
+        if !op.verify(&peer.public_key) {
+            return self.record_rejection(op, RejectionReason::BadSignature, now, true);
+        }
+        // 5. Envelope coherence + replicability.
+        if let Err(detail) = envelope_coherence(op) {
+            return self.record_rejection(
+                op,
+                RejectionReason::IncoherentEnvelope(detail),
+                now,
+                true,
+            );
+        }
+        if !replicable_command(&env.command) {
+            return self.record_rejection(op, RejectionReason::NonReplicableCommand, now, true);
+        }
+        let entity = command_entity(&env.command);
+        // An entity with an unresolved conflict holds further
+        // operations about it as conflicts too: nothing applies
+        // on top of a divergence a human has not decided.
+        if let Some((kind, entity_id)) = &entity {
+            match self.store.get_sync_record(&tenant, *kind, entity_id) {
+                Ok(Some(record)) if record.state == SyncState::Conflicted => {
+                    return self.record_conflict(op, *kind, entity_id, None, now);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                        "{e:?}"
+                    )))
+                }
+            }
+        }
+        // 6. Re-execution through the ONE pipeline.
+        self.import_origin = Some(format!(
+            "mesh_origin={} mesh_origin_seq={} mesh_origin_receipt={}",
+            env.origin, env.origin_seq, env.receipt.id
+        ));
+        let receipts_before = self.store.receipts().map(|r| r.len()).unwrap_or(0);
+        let request = Request {
+            tenant: Some(tenant.clone()),
+            principal: Some(env.principal.clone()),
+            command: env.command.clone(),
+        };
+        let outcome = self.execute(&request, now);
+        self.import_origin = None;
+        match outcome {
+            ExecutionOutcome::Executed(receipt) => {
+                if let Err(e) = self.record_applied_verdict(op, RecordedVerdict::Applied) {
+                    return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                        "{e:?}"
+                    )));
+                }
+                if let Some((kind, entity_id)) = &entity {
+                    self.posture_after_applied(&tenant, *kind, entity_id);
+                }
+                ImportOutcome::Applied(receipt)
+            }
+            ExecutionOutcome::Denied(reason) => {
+                if denial_is_state_divergence(&reason) {
+                    match &entity {
+                        Some((kind, entity_id)) => {
+                            self.record_conflict(op, *kind, entity_id, None, now)
+                        }
+                        None => self.record_rejection(
+                            op,
+                            RejectionReason::AuthorizationDenied(reason),
+                            now,
+                            true,
+                        ),
+                    }
+                } else {
+                    if let Err(e) = self.record_applied_verdict(
+                        op,
+                        RecordedVerdict::RejectedRemote(format!(
+                            "{:?}",
+                            RejectionReason::AuthorizationDenied(reason.clone())
+                        )),
+                    ) {
+                        return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                            "{e:?}"
+                        )));
+                    }
+                    // The pipeline's own AuthorizationDenied
+                    // receipt (provenance-prefixed) is the
+                    // chain evidence for this rejection.
+                    let receipt = self
+                        .store
+                        .receipts()
+                        .ok()
+                        .filter(|rs| rs.len() > receipts_before)
+                        .and_then(|rs| rs.last().cloned());
+                    ImportOutcome::RejectedRemote {
+                        reason: RejectionReason::AuthorizationDenied(reason),
+                        receipt,
+                    }
+                }
+            }
+            ExecutionOutcome::Conflict(conflict) => match &entity {
+                Some((kind, entity_id)) => {
+                    self.record_conflict(op, *kind, entity_id, Some(conflict.actual), now)
+                }
+                None => ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                    "revision conflict on a command with no primary entity: {conflict:?}"
+                ))),
+            },
+            ExecutionOutcome::BoundaryViolation(bv) => {
+                self.record_rejection(op, RejectionReason::BoundaryViolation(bv), now, true)
+            }
+            ExecutionOutcome::Unknown(u) => ImportOutcome::Unknown(u),
+        }
+    }
+
+    /// Record a rejection in the applied-op registry and (when
+    /// `receipt` is set and the tenant chain exists) as a
+    /// `RemoteOperationRejected` receipt. The registry write is
+    /// what makes the verdict idempotent; the receipt is the
+    /// chain-visible evidence. `write_registry` is false only
+    /// for op-id collisions, where the first verdict stands
+    /// and the registry must not be rewritten.
+    fn record_rejection(
+        &mut self,
+        op: &SignedOp,
+        reason: RejectionReason,
+        now: i64,
+        write_registry: bool,
+    ) -> ImportOutcome {
+        if write_registry {
+            if let Err(e) = self.record_applied_verdict(
+                op,
+                RecordedVerdict::RejectedRemote(format!("{reason:?}")),
+            ) {
+                return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")));
+            }
+        }
+        let env = &op.envelope;
+        let receipt = self.append_receipt(ReceiptDraft {
+            event: ReceiptEvent::RemoteOperationRejected,
+            tenant: env.tenant.clone(),
+            actor: env.principal.person_id.clone(),
+            action: env.command.required_capability().action.to_string(),
+            entity: String::new(),
+            revision: 0,
+            timestamp: now,
+            detail: format!(
+                "origin={} origin_seq={} reason={reason:?}",
+                env.origin, env.origin_seq
+            ),
+        });
+        ImportOutcome::RejectedRemote {
+            reason,
+            receipt: receipt.ok(),
+        }
+    }
+
+    /// Preserve a divergent remote operation as a conflict:
+    /// the conflict record (the remote version, inspectable),
+    /// the registry verdict, the entity's posture, and the
+    /// chain receipt — in that order, so the record exists
+    /// before anything claims it does.
+    fn record_conflict(
+        &mut self,
+        op: &SignedOp,
+        kind: SyncEntityKind,
+        entity_id: &str,
+        local_revision: Option<u64>,
+        now: i64,
+    ) -> ImportOutcome {
+        let env = &op.envelope;
+        let tenant = &env.tenant;
+        let local_revision = match local_revision {
+            Some(r) => r,
+            None => self
+                .entity_revision(tenant, kind, entity_id)
+                .ok()
+                .flatten()
+                .map(|r| r.0)
+                .unwrap_or(0),
+        };
+        let conflict_id = ConflictRecord::derive_id(&op.op_id(), tenant, kind, entity_id);
+        let record = ConflictRecord {
+            id: conflict_id.clone(),
+            tenant: tenant.clone(),
+            revision: Revision::initial(),
+            entity_kind: kind,
+            entity_id: entity_id.to_string(),
+            origin: env.origin.clone(),
+            origin_seq: env.origin_seq,
+            origin_receipt: env.receipt.clone(),
+            principal: env.principal.clone(),
+            command: env.command.clone(),
+            remote_expected_revision: command_expected_revision(&env.command),
+            local_revision,
+            state: ConflictState::Open,
+            detected_at: now,
+        };
+        if let Err(e) = self.store.commit_conflict(None, record) {
+            return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")));
+        }
+        if let Err(e) = self.record_applied_verdict(
+            op,
+            RecordedVerdict::Conflicted(conflict_id.clone()),
+        ) {
+            return ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")));
+        }
+        self.posture_after_conflict(tenant, kind, entity_id);
+        match self.append_receipt(ReceiptDraft {
+            event: ReceiptEvent::RemoteConflictDetected,
+            tenant: tenant.clone(),
+            actor: env.principal.person_id.clone(),
+            action: env.command.required_capability().action.to_string(),
+            entity: entity_id.to_string(),
+            revision: local_revision,
+            timestamp: now,
+            detail: format!(
+                "conflict={conflict_id} kind={} origin={} origin_seq={} origin_receipt={}",
+                kind.name(),
+                env.origin,
+                env.origin_seq,
+                env.receipt.id
+            ),
+        }) {
+            Ok(receipt) => ImportOutcome::Conflicted {
+                conflict: conflict_id,
+                receipt,
+            },
+            Err(e) => {
+                ImportOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        }
+    }
+
+    fn record_applied_verdict(
+        &mut self,
+        op: &SignedOp,
+        verdict: RecordedVerdict,
+    ) -> Result<(), StoreError> {
+        self.store.record_applied(AppliedOpRecord {
+            op_id: op.op_id(),
+            tenant: op.envelope.tenant.clone(),
+            origin: op.envelope.origin.clone(),
+            origin_seq: op.envelope.origin_seq,
+            digest: op.digest(),
+            verdict,
+        })
+    }
+
+    /// Posture after a clean import: the entity now stands at
+    /// the origin's validated revision. `PendingSync` advances
+    /// along the table's edge to `Synced`; an entity with no
+    /// record is *born* into the sync bookkeeping at `Synced`
+    /// (a record's creation is not a transition — the table
+    /// governs transitions of existing records, and §12's
+    /// no-lying rule binds claims a node makes about itself,
+    /// not facts a validated peer operation established). A
+    /// record standing at `LocalOnly` — an operator withdrew
+    /// this entity from replication — is left exactly there:
+    /// an import does not override the operator.
+    fn posture_after_applied(&mut self, tenant: &TenantId, kind: SyncEntityKind, entity_id: &str) {
+        match self.store.get_sync_record(tenant, kind, entity_id) {
+            Ok(Some(record)) => {
+                if record.state == SyncState::PendingSync {
+                    let moved = SyncRecord {
+                        state: SyncState::Synced,
+                        revision: record.revision.next(),
+                        ..record.clone()
+                    };
+                    let _ = self
+                        .store
+                        .commit_sync_record(Some(record.revision), moved);
+                }
+            }
+            Ok(None) => {
+                let record = SyncRecord {
+                    tenant: tenant.clone(),
+                    revision: Revision::initial(),
+                    entity_kind: kind,
+                    entity_id: entity_id.to_string(),
+                    state: SyncState::Synced,
+                };
+                let _ = self.store.commit_sync_record(None, record);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Posture after a conflict is recorded: `PendingSync` and
+    /// `Synced` move to `Conflicted` along the table's edges; a
+    /// record at `LocalOnly` (withdrawn by the operator) stays
+    /// — the conflict record is the preservation, the posture
+    /// keeps the operator's decision; no record → the entity
+    /// enters the bookkeeping at `Conflicted`, the fact the
+    /// peer's operation established.
+    fn posture_after_conflict(&mut self, tenant: &TenantId, kind: SyncEntityKind, entity_id: &str) {
+        match self.store.get_sync_record(tenant, kind, entity_id) {
+            Ok(Some(record)) => {
+                if matches!(record.state, SyncState::PendingSync | SyncState::Synced) {
+                    let moved = SyncRecord {
+                        state: SyncState::Conflicted,
+                        revision: record.revision.next(),
+                        ..record.clone()
+                    };
+                    let _ = self
+                        .store
+                        .commit_sync_record(Some(record.revision), moved);
+                }
+            }
+            Ok(None) => {
+                let record = SyncRecord {
+                    tenant: tenant.clone(),
+                    revision: Revision::initial(),
+                    entity_kind: kind,
+                    entity_id: entity_id.to_string(),
+                    state: SyncState::Conflicted,
+                };
+                let _ = self.store.commit_sync_record(None, record);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// The current revision of one entity, by kind — the
+    /// sibling of `entity_presence` (Phase 9's bulk, paid a
+    /// second time for the same reason: the store surface is
+    /// per-entity, and a generic read would be a tenant-less
+    /// one). `None` = no such entity here.
+    fn entity_revision(
+        &self,
+        tenant: &TenantId,
+        kind: SyncEntityKind,
+        entity_id: &str,
+    ) -> Result<Option<Revision>, StoreError> {
+        macro_rules! probe {
+            ($id_ty:ty, $get:ident) => {{
+                let id = <$id_ty>::new(entity_id);
+                match self.store.$get(tenant, &id)? {
+                    Some(e) => Some(e.revision),
+                    None => None,
+                }
+            }};
+        }
+        Ok(match kind {
+            SyncEntityKind::Person => probe!(PersonId, get_person),
+            SyncEntityKind::Organization => probe!(OrganizationId, get_organization),
+            SyncEntityKind::Membership => probe!(MembershipId, get_membership),
+            SyncEntityKind::Project => probe!(ProjectId, get_project),
+            SyncEntityKind::WorkOrder => probe!(WorkOrderId, get_work_order),
+            SyncEntityKind::Assignment => probe!(AssignmentId, get_assignment),
+            SyncEntityKind::Dependency => probe!(DependencyId, get_dependency),
+            SyncEntityKind::Milestone => probe!(MilestoneId, get_milestone),
+            SyncEntityKind::Place => probe!(PlaceId, get_place),
+            SyncEntityKind::Event => probe!(EventId, get_event),
+            SyncEntityKind::Schedule => probe!(ScheduleId, get_schedule),
+            SyncEntityKind::Occurrence => probe!(OccurrenceId, get_occurrence),
+            SyncEntityKind::Reservation => probe!(ReservationId, get_reservation),
+            SyncEntityKind::Resource => probe!(ResourceId, get_resource),
+            SyncEntityKind::ResourceNeed => probe!(ResourceNeedId, get_need),
+            SyncEntityKind::ResourceOffer => probe!(ResourceOfferId, get_offer),
+            SyncEntityKind::ResourceCommitment => {
+                probe!(ResourceCommitmentId, get_commitment)
+            }
+            SyncEntityKind::InventoryObservation => {
+                probe!(InventoryObservationId, get_observation)
+            }
+            SyncEntityKind::FormDefinition => probe!(FormDefinitionId, get_form),
+            SyncEntityKind::Submission => probe!(SubmissionId, get_submission),
+            SyncEntityKind::FileReference => probe!(FileReferenceId, get_file_reference),
+            SyncEntityKind::Message => probe!(MessageId, get_message),
+            SyncEntityKind::NotificationPreference => {
+                probe!(NotificationPreferenceId, get_preference)
+            }
+            SyncEntityKind::OutboxEntry => probe!(OutboxEntryId, get_outbox_entry),
+            SyncEntityKind::ContentDocument => probe!(ContentDocumentId, get_document),
+        })
+    }
+
     /// The principal's effective capabilities in a tenant: direct
     /// grants plus the capabilities of every role on every *active*
     /// membership they hold in the tenant. A suspended membership
@@ -4069,6 +4801,19 @@ impl<S: Repository> Kernel<S> {
             }
         }
         Ok(caps)
+    }
+
+    /// Prefix a receipt detail with the import provenance
+    /// while a remote operation is being re-executed, so the
+    /// receiver's chain names the origin of every act an
+    /// import causes (Phase 10). Outside an import the detail
+    /// is unchanged.
+    fn detail_with_origin(&self, detail: &str) -> String {
+        match &self.import_origin {
+            Some(origin) if detail.is_empty() => origin.clone(),
+            Some(origin) => format!("{origin} {detail}"),
+            None => detail.to_string(),
+        }
     }
 
     fn append_receipt(&mut self, draft: ReceiptDraft) -> Result<Receipt, StoreError> {
@@ -4102,7 +4847,7 @@ impl<S: Repository> Kernel<S> {
             entity: entity.to_string(),
             revision,
             timestamp: now,
-            detail: detail.to_string(),
+            detail: self.detail_with_origin(detail),
         }) {
             Ok(r) => ExecutionOutcome::Executed(r),
             Err(e) => ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}"))),
@@ -4122,6 +4867,7 @@ impl<S: Repository> Kernel<S> {
         let actor = principal
             .map(|p| p.person_id.clone())
             .unwrap_or_else(|| PersonId::new("unauthenticated"));
+        let detail = self.detail_with_origin(&format!("{reason:?}"));
         let _ = self.append_receipt(ReceiptDraft {
             event: ReceiptEvent::AuthorizationDenied,
             tenant: tenant.clone(),
@@ -4130,7 +4876,7 @@ impl<S: Repository> Kernel<S> {
             entity: String::new(),
             revision: 0,
             timestamp: now,
-            detail: format!("{reason:?}"),
+            detail,
         });
         ExecutionOutcome::Denied(reason)
     }
@@ -4161,6 +4907,55 @@ impl<S: Repository> Kernel<S> {
             }
         }
     }
+}
+
+/// Whether a pipeline denial during mesh import classifies as
+/// state divergence (the op was legitimate and authorized, but
+/// the two nodes' states have moved apart → preserve as a
+/// conflict) rather than an authorization failure (the
+/// receiver's kernel would deny this op → RejectedRemote).
+/// The line is §11's validation list read as two questions:
+/// *authority* questions (capability, policy, schema,
+/// authentication, existence) reject; *ancestry/state*
+/// questions (revision — which arrives as its own outcome —
+/// capacity, lifecycle state, quantity, already-exists)
+/// conflict. `NotFound` rejects: in chain-order delivery it
+/// means the op's world genuinely is not the receiver's, and
+/// inventing a conflict over an absent entity would preserve
+/// a divergence that may only be an ordering artefact.
+fn denial_is_state_divergence(reason: &DenyReason) -> bool {
+    matches!(
+        reason,
+        DenyReason::CapacityExhausted { .. }
+            | DenyReason::QuantityExhausted { .. }
+            | DenyReason::InvalidState { .. }
+            | DenyReason::AlreadyExists { .. }
+    )
+}
+
+/// The mesh envelope's internal agreement (Phase 10): the
+/// command's tenant, the receipt's tenant, the chain position
+/// and the actor must all be the envelope's, and the origin
+/// receipt's content id must recompute — a receipt that does
+/// not verify against itself is not evidence of anything.
+fn envelope_coherence(op: &SignedOp) -> Result<(), String> {
+    let env = &op.envelope;
+    if env.command.tenant() != &env.tenant {
+        return Err("command tenant disagrees with envelope tenant".to_string());
+    }
+    if env.receipt.tenant != env.tenant {
+        return Err("receipt tenant disagrees with envelope tenant".to_string());
+    }
+    if env.receipt.seq != env.origin_seq {
+        return Err("receipt seq disagrees with origin_seq".to_string());
+    }
+    if env.receipt.actor != env.principal.person_id {
+        return Err("receipt actor disagrees with envelope principal".to_string());
+    }
+    if env.receipt.id != env.receipt.recompute_id() {
+        return Err("origin receipt content id does not recompute".to_string());
+    }
+    Ok(())
 }
 
 /// Materialise a `Role` entity from a tenant configuration
@@ -4248,6 +5043,7 @@ fn command_object_id(cmd: &Command) -> String {
         Command::WithdrawDocument { document, .. } => document.to_string(),
         Command::QueueForSync { entity_id, .. } => entity_id.clone(),
         Command::WithdrawFromSync { entity_id, .. } => entity_id.clone(),
+        Command::ResolveConflict { conflict, .. } => conflict.to_string(),
     }
 }
 

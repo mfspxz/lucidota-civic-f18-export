@@ -26,19 +26,23 @@ use civic_core::id::{
     ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 use civic_core::identity::{IdentityBinding, Person};
+use civic_core::mesh::{
+    AppliedOpRecord, ConflictId, ConflictRecord, NodeId, OpRecord, PeerDeclaration,
+};
 use civic_core::messaging::{Message, NotificationChannel, NotificationPreference, OutboxEntry};
 use civic_core::receipt::Receipt;
 use civic_core::resources::{
     InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
 };
 use civic_core::store::{
-    AssignmentStore, ContentDocumentStore, DependencyStore, EventStore, FileAccessGrantStore,
-    FileReferenceStore, FormDefinitionStore, GrantStore, IdentityBindingStore,
-    InventoryObservationStore, MembershipStore, MessageStore, MilestoneStore,
-    NotificationPreferenceStore, OccurrenceStore, OrganizationStore, OutboxStore, PersonStore,
-    PlaceStore, ProjectStore, ReceiptStore, Repository, ReservationStore, ResourceCommitmentStore,
-    ResourceNeedStore, ResourceOfferStore, ResourceStore, RoleStore, ScheduleStore,
-    StoreCapabilities, StoreError, SubmissionStore, SyncStore, TenantStore, WorkOrderStore,
+    AssignmentStore, ConflictStore, ContentDocumentStore, DependencyStore, EventStore,
+    FileAccessGrantStore, FileReferenceStore, FormDefinitionStore, GrantStore,
+    IdentityBindingStore, InventoryObservationStore, MembershipStore, MessageStore, MilestoneStore,
+    NotificationPreferenceStore, OccurrenceStore, OpLogStore, OrganizationStore, OutboxStore,
+    PeerStore, PersonStore, PlaceStore, ProjectStore, ReceiptStore, Repository, ReservationStore,
+    ResourceCommitmentStore, ResourceNeedStore, ResourceOfferStore, ResourceStore, RoleStore,
+    ScheduleStore, StoreCapabilities, StoreError, SubmissionStore, SyncStore, TenantStore,
+    WorkOrderStore,
 };
 use civic_core::sync::{SyncEntityKind, SyncRecord};
 use civic_core::tenant::Tenant;
@@ -116,6 +120,19 @@ pub struct MemoryStore {
     /// posture; this map holds only entities whose posture has
     /// been moved by a command.
     sync_records: BTreeMap<(String, String, String), SyncRecord>,
+    /// Mesh peer declarations keyed by (tenant, node) — Phase
+    /// 10. Deployment records, written at kernel bind.
+    peers: BTreeMap<(String, String), PeerDeclaration>,
+    /// The op outbox: executed replicable commands keyed by
+    /// (tenant, receipt chain position) — Phase 10.
+    op_records: BTreeMap<(String, u64), OpRecord>,
+    /// Verdicts on remote operations, keyed by op id — the
+    /// idempotence registry, Phase 10.
+    applied_ops: BTreeMap<String, AppliedOpRecord>,
+    /// Preserved mesh conflicts keyed by (tenant, conflict
+    /// id) — Phase 10. Resolved records stay; nothing here is
+    /// ever deleted.
+    conflicts: BTreeMap<Key, ConflictRecord>,
     receipts: Vec<Receipt>,
     advertised: Option<StoreCapabilities>,
     /// Test-facing fault injection (Phase 6): when set,
@@ -219,6 +236,10 @@ impl MemoryStore {
             "documents": self.documents.values().collect::<Vec<_>>(),
             "content_revisions": self.content_revisions.values().collect::<Vec<_>>(),
             "sync_records": self.sync_records.values().collect::<Vec<_>>(),
+            "peers": self.peers.values().collect::<Vec<_>>(),
+            "op_records": self.op_records.values().collect::<Vec<_>>(),
+            "applied_ops": self.applied_ops.values().collect::<Vec<_>>(),
+            "conflicts": self.conflicts.values().collect::<Vec<_>>(),
             "receipts": self.receipts,
         });
         hex::encode(Sha256::digest(
@@ -1464,6 +1485,112 @@ impl SyncStore for MemoryStore {
     }
 }
 
+impl PeerStore for MemoryStore {
+    fn get_peer(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<PeerDeclaration>, StoreError> {
+        Ok(self
+            .peers
+            .get(&(tenant.0.clone(), node.0.clone()))
+            .cloned())
+    }
+    fn record_peer(&mut self, peer: PeerDeclaration) -> Result<(), StoreError> {
+        let k = (peer.tenant.0.clone(), peer.node.0.clone());
+        match self.peers.get(&k) {
+            Some(existing) if *existing == peer => Ok(()),
+            Some(_) => Err(StoreError::AlreadyExists {
+                entity: format!("peer {} for tenant {}", peer.node, peer.tenant),
+            }),
+            None => {
+                self.peers.insert(k, peer);
+                Ok(())
+            }
+        }
+    }
+    fn peers_in_tenant(&self, tenant: &TenantId) -> Result<Vec<PeerDeclaration>, StoreError> {
+        Ok(self
+            .peers
+            .values()
+            .filter(|p| &p.tenant == tenant)
+            .cloned()
+            .collect())
+    }
+}
+
+impl OpLogStore for MemoryStore {
+    fn record_op(&mut self, op: OpRecord) -> Result<(), StoreError> {
+        let k = (op.tenant.0.clone(), op.receipt_seq);
+        if self.op_records.contains_key(&k) {
+            return Err(StoreError::AlreadyExists {
+                entity: format!("op record {}#{}", op.tenant, op.receipt_seq),
+            });
+        }
+        self.op_records.insert(k, op);
+        Ok(())
+    }
+    fn ops_after(&self, tenant: &TenantId, after_seq: u64) -> Result<Vec<OpRecord>, StoreError> {
+        Ok(self
+            .op_records
+            .values()
+            .filter(|o| &o.tenant == tenant && o.receipt_seq > after_seq)
+            .cloned()
+            .collect())
+    }
+    fn get_applied(&self, op_id: &str) -> Result<Option<AppliedOpRecord>, StoreError> {
+        Ok(self.applied_ops.get(op_id).cloned())
+    }
+    fn record_applied(&mut self, record: AppliedOpRecord) -> Result<(), StoreError> {
+        if self.applied_ops.contains_key(&record.op_id) {
+            return Err(StoreError::AlreadyExists {
+                entity: format!("applied op {}", record.op_id),
+            });
+        }
+        self.applied_ops.insert(record.op_id.clone(), record);
+        Ok(())
+    }
+}
+
+impl ConflictStore for MemoryStore {
+    fn get_conflict(
+        &self,
+        tenant: &TenantId,
+        id: &ConflictId,
+    ) -> Result<Option<ConflictRecord>, StoreError> {
+        Ok(self.conflicts.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_conflict(&self, id: &ConflictId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .conflicts
+            .values()
+            .find(|c| &c.id == id)
+            .map(|c| c.tenant.clone()))
+    }
+    fn conflicts_in_tenant(&self, tenant: &TenantId) -> Result<Vec<ConflictRecord>, StoreError> {
+        Ok(self
+            .conflicts
+            .values()
+            .filter(|c| &c.tenant == tenant)
+            .cloned()
+            .collect())
+    }
+    fn commit_conflict(
+        &mut self,
+        expected: Option<Revision>,
+        record: ConflictRecord,
+    ) -> Result<(), StoreError> {
+        let k = key(&record.tenant, record.id.as_str());
+        check_commit(
+            self.conflicts.get(&k).map(|c| c.revision),
+            expected,
+            "conflict",
+        )?;
+        self.conflicts.insert(k, record);
+        Ok(())
+    }
+}
+
 impl ReceiptStore for MemoryStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
         Ok(self.receipts.clone())
@@ -1712,6 +1839,22 @@ fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
         "put_sync_record" => {
             let r: SyncRecord = entity_from(entity)?;
             inner.commit_sync_record(expected_for(r.revision), r)
+        }
+        "put_peer" => {
+            let p: PeerDeclaration = entity_from(entity)?;
+            inner.record_peer(p)
+        }
+        "put_op" => {
+            let o: OpRecord = entity_from(entity)?;
+            inner.record_op(o)
+        }
+        "put_applied" => {
+            let a: AppliedOpRecord = entity_from(entity)?;
+            inner.record_applied(a)
+        }
+        "put_conflict" => {
+            let c: ConflictRecord = entity_from(entity)?;
+            inner.commit_conflict(expected_for(c.revision), c)
         }
         "append_receipt" => {
             let r: Receipt = entity_from(entity)?;
@@ -2674,6 +2817,79 @@ impl SyncStore for AppendLogStore {
             "put_sync_record",
             record,
             self.inner.commit_sync_record(expected, record.clone())
+        )
+    }
+}
+
+impl PeerStore for AppendLogStore {
+    fn get_peer(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<PeerDeclaration>, StoreError> {
+        self.inner.get_peer(tenant, node)
+    }
+    fn record_peer(&mut self, peer: PeerDeclaration) -> Result<(), StoreError> {
+        // The delegate macro logs on success — including the
+        // agree-with-existing no-op, whose replay is likewise
+        // a no-op (record_peer is agree-or-refuse). A duplicate
+        // line in the log is the honest trace of a rebind.
+        delegate!(
+            self,
+            "put_peer",
+            peer,
+            self.inner.record_peer(peer.clone())
+        )
+    }
+    fn peers_in_tenant(&self, tenant: &TenantId) -> Result<Vec<PeerDeclaration>, StoreError> {
+        self.inner.peers_in_tenant(tenant)
+    }
+}
+
+impl OpLogStore for AppendLogStore {
+    fn record_op(&mut self, op: OpRecord) -> Result<(), StoreError> {
+        delegate!(self, "put_op", op, self.inner.record_op(op.clone()))
+    }
+    fn ops_after(&self, tenant: &TenantId, after_seq: u64) -> Result<Vec<OpRecord>, StoreError> {
+        self.inner.ops_after(tenant, after_seq)
+    }
+    fn get_applied(&self, op_id: &str) -> Result<Option<AppliedOpRecord>, StoreError> {
+        self.inner.get_applied(op_id)
+    }
+    fn record_applied(&mut self, record: AppliedOpRecord) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_applied",
+            record,
+            self.inner.record_applied(record.clone())
+        )
+    }
+}
+
+impl ConflictStore for AppendLogStore {
+    fn get_conflict(
+        &self,
+        tenant: &TenantId,
+        id: &ConflictId,
+    ) -> Result<Option<ConflictRecord>, StoreError> {
+        self.inner.get_conflict(tenant, id)
+    }
+    fn locate_conflict(&self, id: &ConflictId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_conflict(id)
+    }
+    fn conflicts_in_tenant(&self, tenant: &TenantId) -> Result<Vec<ConflictRecord>, StoreError> {
+        self.inner.conflicts_in_tenant(tenant)
+    }
+    fn commit_conflict(
+        &mut self,
+        expected: Option<Revision>,
+        record: ConflictRecord,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_conflict",
+            record,
+            self.inner.commit_conflict(expected, record.clone())
         )
     }
 }

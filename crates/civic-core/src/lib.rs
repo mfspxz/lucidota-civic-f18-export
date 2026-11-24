@@ -16,6 +16,7 @@ pub mod forms;
 pub mod id;
 pub mod identity;
 pub mod kernel;
+pub mod mesh;
 pub mod messaging;
 pub mod policy;
 pub mod receipt;
@@ -56,6 +57,12 @@ pub use id::{
 };
 pub use identity::{AuthenticatedPrincipal, IdentityAssurance, IdentityBinding, Person};
 pub use kernel::{BindError, Kernel};
+pub use mesh::{
+    command_entity, command_expected_revision, replicable_command, translate_expected_revision,
+    AppliedOpRecord, ConflictId, ConflictRecord, ConflictState, ConflictWinner, ImportOutcome,
+    MeshError, NodeId, NodeIdentity, OpEnvelope, OpRecord, PeerDeclaration, RecordedVerdict,
+    RejectionReason, SignedOp,
+};
 pub use messaging::{
     delivery_decision, Message, NotificationChannel, NotificationClass, NotificationPreference,
     OutboxEntry, OutboxState, SuppressionDecision, SuppressionReason,

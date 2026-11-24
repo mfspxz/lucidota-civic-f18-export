@@ -713,6 +713,97 @@ pub trait ReceiptStore {
     fn append_receipt(&mut self, receipt: Receipt) -> Result<(), StoreError>;
 }
 
+/// Mesh peer declarations (Phase 10, §11's KnownPeers). A
+/// declaration is keyed by (tenant, node): a node is a peer
+/// *for a tenant*, never in the abstract. Recording is
+/// agree-or-refuse: an identical record is a no-op, a
+/// different key for the same (tenant, node) is
+/// `AlreadyExists` — re-keying a peer is a new trust decision,
+/// not an update.
+pub trait PeerStore {
+    fn get_peer(
+        &self,
+        tenant: &TenantId,
+        node: &crate::mesh::NodeId,
+    ) -> Result<Option<crate::mesh::PeerDeclaration>, StoreError>;
+    fn record_peer(&mut self, peer: crate::mesh::PeerDeclaration) -> Result<(), StoreError>;
+    /// Every peer declared for one tenant. A read for
+    /// projections and tests.
+    fn peers_in_tenant(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<crate::mesh::PeerDeclaration>, StoreError>;
+}
+
+/// The mesh operation log (Phase 10): the node's outbox of
+/// executed, replicable commands (§12's operation record) and
+/// its registry of verdicts on remote operations. The two
+/// halves share one trait because they are one bookkeeping
+/// surface — what this node sent, and what it decided about
+/// what it received.
+pub trait OpLogStore {
+    /// Record one executed command as an exportable
+    /// operation. Keyed by (tenant, receipt_seq): recording
+    /// the same position twice is `AlreadyExists` — a chain
+    /// position names one act.
+    fn record_op(&mut self, op: crate::mesh::OpRecord) -> Result<(), StoreError>;
+    /// Every recorded operation for one tenant after the
+    /// given chain position, in chain order — the export
+    /// surface a peer sync reads from.
+    fn ops_after(
+        &self,
+        tenant: &TenantId,
+        after_seq: u64,
+    ) -> Result<Vec<crate::mesh::OpRecord>, StoreError>;
+    /// The verdict already recorded for one op id, if any —
+    /// the idempotence check. Absence means this node has
+    /// never decided about that operation.
+    fn get_applied(
+        &self,
+        op_id: &str,
+    ) -> Result<Option<crate::mesh::AppliedOpRecord>, StoreError>;
+    /// Record the verdict reached for a remote operation.
+    /// Keyed by op id: a second record for the same op id is
+    /// `AlreadyExists` — verdicts are not revised, they are
+    /// superseded only by the conflict-resolution machinery
+    /// acting on the conflict record, never by rewriting the
+    /// registry.
+    fn record_applied(
+        &mut self,
+        record: crate::mesh::AppliedOpRecord,
+    ) -> Result<(), StoreError>;
+}
+
+/// Preserved mesh conflicts (Phase 10). Conflicts are
+/// revisioned entities: detection creates the record,
+/// resolution commits a new revision of it — the record is
+/// never deleted, and a resolved conflict remains readable
+/// with its preserved operation intact.
+pub trait ConflictStore {
+    fn get_conflict(
+        &self,
+        tenant: &TenantId,
+        id: &crate::mesh::ConflictId,
+    ) -> Result<Option<crate::mesh::ConflictRecord>, StoreError>;
+    /// Which tenant, if any, holds this conflict — no record
+    /// data (the `locate_*` discipline, §3).
+    fn locate_conflict(
+        &self,
+        id: &crate::mesh::ConflictId,
+    ) -> Result<Option<TenantId>, StoreError>;
+    /// Every conflict recorded in this tenant, open and
+    /// resolved. A read for projections and tests.
+    fn conflicts_in_tenant(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<crate::mesh::ConflictRecord>, StoreError>;
+    fn commit_conflict(
+        &mut self,
+        expected: Option<Revision>,
+        record: crate::mesh::ConflictRecord,
+    ) -> Result<(), StoreError>;
+}
+
 /// The full repository surface the kernel binds to. One adapter
 /// implements all of it; the traits stay narrow so a later phase
 /// can split backends per entity without touching the kernel.
@@ -749,5 +840,8 @@ pub trait Repository:
     + ContentDocumentStore
     + SyncStore
     + ReceiptStore
+    + PeerStore
+    + OpLogStore
+    + ConflictStore
 {
 }
