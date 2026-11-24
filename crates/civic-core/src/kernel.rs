@@ -1,0 +1,1165 @@
+//! The kernel: ONE authority pipeline for every mutation
+//! (mission §24).
+//!
+//! ```text
+//! proposal (client concern — humans may enter below this layer)
+//!   -> tenant resolution      (§3: missing/unknown/ambiguous = DENY)
+//!   -> authentication         (§5: a principal is required)
+//!   -> schema validation      (§14: typed commands only)
+//!   -> capability lookup      (§6: capabilities are authority)
+//!   -> tenant policy          (§7: Allow / Deny / Unknown)
+//!   -> kernel authorization   (state, boundary, subject scope)
+//!   -> transaction            (expected-revision commits, §9)
+//!   -> receipt                (§34: hash-chained)
+//! ```
+//!
+//! No stage may be bypassed, by any client, automation, or admin
+//! (§24, §29). `Unknown` at any stage means no mutation.
+
+use crate::capability::{
+    Capability, CapabilityGrant, CapabilityRequest, MembershipState,
+};
+use crate::command::{object_type_for_action, Command, Request};
+use crate::domain::{Assignment, AssignmentState, WorkOrder, WorkOrderState};
+use crate::id::{PersonId, Revision, RoleId, TenantId};
+use crate::identity::AuthenticatedPrincipal;
+use crate::policy::PolicyOutcome;
+use crate::receipt::{Receipt, ReceiptEvent};
+use crate::store::{Repository, StoreError};
+use crate::tenant::{RoleDefinition, Tenant};
+use crate::verdict::{
+    BoundaryViolation, DenyReason, ExecutionOutcome, RevisionConflict, UnknownReason,
+};
+use organelle_manifest::MutationClass;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BindError {
+    /// The storage adapter cannot fence queries by tenant (ST-02).
+    UnfencedStorage,
+    /// The storage adapter does not enforce expected revisions.
+    RevisionsNotChecked,
+    /// Bootstrap grants could not be recorded.
+    StoreUnavailable(String),
+}
+
+pub struct Kernel<S: Repository> {
+    store: S,
+}
+
+impl<S: Repository> Kernel<S> {
+    /// Bind a store. The adapter's advertised capabilities are
+    /// checked first: an adapter that cannot provide a kernel
+    /// invariant cannot bind (§9, ST-02). Deployment bootstrap
+    /// grants (e.g. a platform operator's `tenant.create`) are
+    /// recorded here — deployment is the only source of grants
+    /// outside authorised commands.
+    pub fn bind(store: S, bootstrap_grants: Vec<CapabilityGrant>) -> Result<Self, BindError> {
+        let caps = store.capabilities();
+        if !caps.tenant_fenced {
+            return Err(BindError::UnfencedStorage);
+        }
+        if !caps.revision_checked_commits {
+            return Err(BindError::RevisionsNotChecked);
+        }
+        let mut kernel = Self { store };
+        for grant in bootstrap_grants {
+            kernel
+                .store
+                .add_grant(grant)
+                .map_err(|e| BindError::StoreUnavailable(format!("{e:?}")))?;
+        }
+        Ok(kernel)
+    }
+
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    pub fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
+        self.store.receipts()
+    }
+
+    /// Execute one typed command through the pipeline.
+    pub fn execute(&mut self, req: &Request, now: i64) -> ExecutionOutcome {
+        if let Command::CreateTenant { .. } = &req.command {
+            return self.execute_create_tenant(req, now);
+        }
+        // Stage 1 — tenant resolution (§3). Failures here are
+        // pre-chain: no tenant exists to receipt under, and the
+        // store must remain byte-identical (ST-01).
+        let tenant_id = match &req.tenant {
+            None => return ExecutionOutcome::Denied(DenyReason::MissingTenant),
+            Some(t) => t.clone(),
+        };
+        if &tenant_id != req.command.tenant() {
+            return ExecutionOutcome::Denied(DenyReason::AmbiguousTenant);
+        }
+        let tenant = match self.store.get_tenant(&tenant_id) {
+            Ok(Some(t)) => t,
+            Ok(None) => return ExecutionOutcome::Denied(DenyReason::UnknownTenant),
+            Err(e) => {
+                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                    "{e:?}"
+                )))
+            }
+        };
+        // Stage 2 — authentication (§5).
+        let principal = match &req.principal {
+            None => {
+                return self.deny_receipted(
+                    &tenant_id,
+                    None,
+                    &req.command,
+                    DenyReason::Unauthenticated,
+                    now,
+                )
+            }
+            Some(p) => p.clone(),
+        };
+        if let Some(bound) = &principal.bound_tenant {
+            if bound != &tenant_id {
+                return self.deny_receipted(
+                    &tenant_id,
+                    Some(&principal),
+                    &req.command,
+                    DenyReason::PrincipalBoundElsewhere,
+                    now,
+                );
+            }
+        }
+        // Stage 3 — schema validation (§14).
+        if let Err(detail) = req.command.validate() {
+            return self.deny_receipted(
+                &tenant_id,
+                Some(&principal),
+                &req.command,
+                DenyReason::SchemaInvalid(detail),
+                now,
+            );
+        }
+        // Stage 4 — capability lookup (§6).
+        let effective = match self.effective_capabilities(&tenant_id, &principal.person_id) {
+            Ok(c) => c,
+            Err(e) => {
+                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                    "{e:?}"
+                )))
+            }
+        };
+        let required = req.command.required_capability();
+        let object_id = command_object_id(&req.command);
+        let stage_a_request = CapabilityRequest {
+            action: required.action,
+            object_type: required.object_type,
+            object_id: Some(object_id.as_str()),
+            subject: command_carried_subject(&req.command),
+            tenant: &tenant_id,
+            principal: &principal.person_id,
+            now,
+        };
+        let candidates: Vec<&Capability> = effective
+            .iter()
+            .filter(|c| c.permits(&stage_a_request))
+            .collect();
+        if candidates.is_empty() {
+            return self.deny_receipted(
+                &tenant_id,
+                Some(&principal),
+                &req.command,
+                DenyReason::MissingCapability {
+                    action: required.action.to_string(),
+                },
+                now,
+            );
+        }
+        // Stage 5 — tenant policy (§7).
+        let mut resolvable: BTreeSet<String> = crate::command::KNOWN_ACTIONS
+            .iter()
+            .map(|(a, _)| a.to_string())
+            .collect();
+        for def in &tenant.configuration.role_definitions {
+            for a in &def.capability_actions {
+                resolvable.insert(a.clone());
+            }
+        }
+        match tenant.configuration.policy.evaluate(required.action, &resolvable) {
+            PolicyOutcome::Deny(detail) => {
+                return self.deny_receipted(
+                    &tenant_id,
+                    Some(&principal),
+                    &req.command,
+                    DenyReason::PolicyDenied(detail),
+                    now,
+                )
+            }
+            PolicyOutcome::Unknown(detail) => {
+                return ExecutionOutcome::Unknown(UnknownReason::PolicyUnresolvable(detail))
+            }
+            PolicyOutcome::Pass => {}
+        }
+        for extra in tenant
+            .configuration
+            .policy
+            .additional_requirements_for(required.action)
+        {
+            let met = effective.iter().any(|c| {
+                c.action == *extra
+                    && c.tenant_scope == tenant_id
+                    && c.mutation_class != MutationClass::ReadOnly
+                    && c.expiry.is_none_or(|e| now < e)
+            });
+            if !met {
+                return self.deny_receipted(
+                    &tenant_id,
+                    Some(&principal),
+                    &req.command,
+                    DenyReason::PolicyRequirementUnmet {
+                        action: extra.clone(),
+                    },
+                    now,
+                );
+            }
+        }
+        // Stages 6–8 — kernel authorization over state, transaction,
+        // receipt. Per command.
+        self.execute_authorized(req, &principal, &tenant_id, &candidates, now)
+    }
+
+    /// `CreateTenant` has its own resolution path: the tenant does
+    /// not exist yet, so resolution checks the *request* context
+    /// against the command, and capability is checked against
+    /// deployment bootstrap grants keyed by the new tenant id.
+    fn execute_create_tenant(&mut self, req: &Request, now: i64) -> ExecutionOutcome {
+        let (tenant_id, configuration, founder) = match &req.command {
+            Command::CreateTenant {
+                tenant,
+                configuration,
+                founder,
+            } => (tenant.clone(), configuration.clone(), founder.clone()),
+            _ => unreachable!("guarded by caller"),
+        };
+        match &req.tenant {
+            None => return ExecutionOutcome::Denied(DenyReason::MissingTenant),
+            Some(t) if *t != tenant_id => {
+                return ExecutionOutcome::Denied(DenyReason::AmbiguousTenant)
+            }
+            _ => {}
+        }
+        let principal = match &req.principal {
+            None => return ExecutionOutcome::Denied(DenyReason::Unauthenticated),
+            Some(p) => p.clone(),
+        };
+        if let Some(bound) = &principal.bound_tenant {
+            if bound != &tenant_id {
+                return ExecutionOutcome::Denied(DenyReason::PrincipalBoundElsewhere);
+            }
+        }
+        if let Err(detail) = req.command.validate() {
+            return ExecutionOutcome::Denied(DenyReason::SchemaInvalid(detail));
+        }
+        let grants = match self.store.grants_for(&tenant_id, &principal.person_id) {
+            Ok(g) => g,
+            Err(e) => {
+                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                    "{e:?}"
+                )))
+            }
+        };
+        let cap_req = CapabilityRequest {
+            action: "tenant.create",
+            object_type: "Tenant",
+            object_id: Some(tenant_id.as_str()),
+            subject: None,
+            tenant: &tenant_id,
+            principal: &principal.person_id,
+            now,
+        };
+        if !grants.iter().any(|g| g.capability.permits(&cap_req)) {
+            return ExecutionOutcome::Denied(DenyReason::MissingCapability {
+                action: "tenant.create".to_string(),
+            });
+        }
+        match self.store.get_tenant(&tenant_id) {
+            Ok(Some(_)) => {
+                return ExecutionOutcome::Denied(DenyReason::AlreadyExists {
+                    entity: format!("tenant {tenant_id}"),
+                })
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                    "{e:?}"
+                )))
+            }
+        }
+        let admin_def = match configuration.role_definition(&configuration.admin_role) {
+            Some(d) => d.clone(),
+            None => {
+                return ExecutionOutcome::Denied(DenyReason::Configuration(format!(
+                    "admin_role {} not defined",
+                    configuration.admin_role
+                )))
+            }
+        };
+        // Transaction: tenant, materialised roles, founder grant.
+        let tenant = Tenant {
+            id: tenant_id.clone(),
+            revision: Revision::initial(),
+            configuration: (*configuration).clone(),
+        };
+        if let Err(e) = self.store.commit_tenant(None, tenant) {
+            return self.map_store_error(e, "tenant");
+        }
+        for def in &configuration.role_definitions {
+            let role = materialise_role(&tenant_id, def);
+            if let Err(e) = self.store.commit_role(None, role) {
+                return self.map_store_error(e, "role");
+            }
+        }
+        let admin_role = materialise_role(&tenant_id, &admin_def);
+        for capability in admin_role.capabilities {
+            let grant = CapabilityGrant {
+                tenant: tenant_id.clone(),
+                person: founder.clone(),
+                capability,
+                granted_by: "tenant-bootstrap".to_string(),
+            };
+            if let Err(e) = self.store.add_grant(grant) {
+                return self.map_store_error(e, "grant");
+            }
+        }
+        match self.append_receipt(
+            ReceiptEvent::TenantCreated,
+            &tenant_id,
+            &principal.person_id,
+            "tenant.create",
+            tenant_id.as_str(),
+            1,
+            now,
+            &format!(
+                "founder={} name={}",
+                founder, configuration.display_name
+            ),
+        ) {
+            Ok(r) => ExecutionOutcome::Executed(r),
+            Err(e) => ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                "{e:?}"
+            ))),
+        }
+    }
+
+    /// Stages 6–8 for commands against an existing tenant.
+    fn execute_authorized(
+        &mut self,
+        req: &Request,
+        principal: &AuthenticatedPrincipal,
+        tenant_id: &TenantId,
+        candidates: &[&Capability],
+        now: i64,
+    ) -> ExecutionOutcome {
+        let cmd = &req.command;
+        macro_rules! load {
+            ($get:expr, $locate:expr, $what:expr) => {
+                match $get {
+                    Ok(Some(e)) => e,
+                    Ok(None) => match $locate {
+                        Ok(Some(other)) => {
+                            return ExecutionOutcome::BoundaryViolation(BoundaryViolation {
+                                entity: $what.to_string(),
+                                entity_tenant: other,
+                                context_tenant: tenant_id.clone(),
+                            })
+                        }
+                        Ok(None) => {
+                            return self.deny_receipted(
+                                tenant_id,
+                                Some(principal),
+                                cmd,
+                                DenyReason::NotFound {
+                                    entity: $what.to_string(),
+                                },
+                                now,
+                            )
+                        }
+                        Err(e) => return self.unknown_store(e),
+                    },
+                    Err(e) => return self.unknown_store(e),
+                }
+            };
+        }
+        macro_rules! subject_check {
+            ($subject:expr) => {
+                if !subject_permitted(candidates, cmd, tenant_id, principal, $subject, now) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::MissingCapability {
+                            action: cmd.required_capability().action.to_string(),
+                        },
+                        now,
+                    );
+                }
+            };
+        }
+
+        match cmd {
+            Command::CreatePerson {
+                person,
+                display_name,
+                ..
+            } => {
+                if let Ok(Some(_)) = self.store.get_person(tenant_id, person) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("person {person}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = crate::identity::Person {
+                    id: person.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    display_name: display_name.clone(),
+                };
+                if let Err(e) = self.store.commit_person(None, entity) {
+                    return self.map_store_error(e, "person");
+                }
+                self.executed(
+                    ReceiptEvent::PersonCreated,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    person.as_str(),
+                    1,
+                    now,
+                    "",
+                )
+            }
+            Command::CreateOrganization {
+                organization, name, ..
+            } => {
+                if let Ok(Some(_)) = self.store.get_organization(tenant_id, organization) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("organization {organization}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = crate::domain::Organization {
+                    id: organization.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    name: name.clone(),
+                };
+                if let Err(e) = self.store.commit_organization(None, entity) {
+                    return self.map_store_error(e, "organization");
+                }
+                self.executed(
+                    ReceiptEvent::OrganizationCreated,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    organization.as_str(),
+                    1,
+                    now,
+                    "",
+                )
+            }
+            Command::GrantMembership {
+                membership,
+                person,
+                organization,
+                ..
+            } => {
+                let _p: crate::identity::Person = load!(
+                    self.store.get_person(tenant_id, person),
+                    self.store.locate_person(person),
+                    format!("person {person}")
+                );
+                let _o: crate::domain::Organization = load!(
+                    self.store.get_organization(tenant_id, organization),
+                    self.store.locate_organization(organization),
+                    format!("organization {organization}")
+                );
+                if let Ok(Some(_)) = self.store.get_membership(tenant_id, membership) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("membership {membership}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = crate::capability::Membership {
+                    id: membership.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    person: person.clone(),
+                    organization: organization.clone(),
+                    roles: Vec::new(),
+                    state: MembershipState::Active,
+                };
+                if let Err(e) = self.store.commit_membership(None, entity) {
+                    return self.map_store_error(e, "membership");
+                }
+                self.executed(
+                    ReceiptEvent::MembershipGranted,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    membership.as_str(),
+                    1,
+                    now,
+                    &format!("person={person} organization={organization}"),
+                )
+            }
+            Command::AssignRole {
+                membership,
+                role,
+                expected_revision,
+                ..
+            } => {
+                let mut m: crate::capability::Membership = load!(
+                    self.store.get_membership(tenant_id, membership),
+                    self.store.locate_membership(membership),
+                    format!("membership {membership}")
+                );
+                subject_check!(Some(&m.person));
+                match self.store.get_role_by_name(tenant_id, role) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return self.deny_receipted(
+                            tenant_id,
+                            Some(principal),
+                            cmd,
+                            DenyReason::NotFound {
+                                entity: format!("role {role}"),
+                            },
+                            now,
+                        )
+                    }
+                    Err(e) => return self.unknown_store(e),
+                }
+                if m.roles.contains(role) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("membership {membership}"),
+                            detail: format!("role {role} already assigned"),
+                        },
+                        now,
+                    );
+                }
+                if m.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("membership {membership}"),
+                        expected: expected_revision.0,
+                        actual: m.revision.0,
+                    });
+                }
+                m.roles.push(role.clone());
+                m.revision = m.revision.next();
+                let new_rev = m.revision.0;
+                if let Err(e) = self
+                    .store
+                    .commit_membership(Some(*expected_revision), m)
+                {
+                    return self.map_store_error(e, "membership");
+                }
+                self.executed(
+                    ReceiptEvent::RoleGranted,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    membership.as_str(),
+                    new_rev,
+                    now,
+                    &format!("role={role}"),
+                )
+            }
+            Command::CreateProject {
+                project,
+                organization,
+                name,
+                ..
+            } => {
+                let _o: crate::domain::Organization = load!(
+                    self.store.get_organization(tenant_id, organization),
+                    self.store.locate_organization(organization),
+                    format!("organization {organization}")
+                );
+                if let Ok(Some(_)) = self.store.get_project(tenant_id, project) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("project {project}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = crate::domain::Project {
+                    id: project.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    organization: organization.clone(),
+                    name: name.clone(),
+                };
+                if let Err(e) = self.store.commit_project(None, entity) {
+                    return self.map_store_error(e, "project");
+                }
+                self.executed(
+                    ReceiptEvent::ProjectCreated,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    project.as_str(),
+                    1,
+                    now,
+                    "",
+                )
+            }
+            Command::CreateWorkOrder {
+                work_order,
+                project,
+                title,
+                ..
+            } => {
+                let _p: crate::domain::Project = load!(
+                    self.store.get_project(tenant_id, project),
+                    self.store.locate_project(project),
+                    format!("project {project}")
+                );
+                if let Ok(Some(_)) = self.store.get_work_order(tenant_id, work_order) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("work order {work_order}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = WorkOrder {
+                    id: work_order.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    project: project.clone(),
+                    title: title.clone(),
+                    state: WorkOrderState::Open,
+                };
+                if let Err(e) = self.store.commit_work_order(None, entity) {
+                    return self.map_store_error(e, "work order");
+                }
+                self.executed(
+                    ReceiptEvent::WorkOrderCreated,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    work_order.as_str(),
+                    1,
+                    now,
+                    "",
+                )
+            }
+            Command::AssignWorkOrder {
+                assignment,
+                work_order,
+                assignee,
+                ..
+            } => {
+                let mut wo: WorkOrder = load!(
+                    self.store.get_work_order(tenant_id, work_order),
+                    self.store.locate_work_order(work_order),
+                    format!("work order {work_order}")
+                );
+                let _a: crate::identity::Person = load!(
+                    self.store.get_person(tenant_id, assignee),
+                    self.store.locate_person(assignee),
+                    format!("person {assignee}")
+                );
+                if wo.state != WorkOrderState::Open {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("work order {work_order}"),
+                            detail: format!("state {:?} is not Open", wo.state),
+                        },
+                        now,
+                    );
+                }
+                if let Ok(Some(_)) = self.store.get_assignment(tenant_id, assignment) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("assignment {assignment}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = Assignment {
+                    id: assignment.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    work_order: work_order.clone(),
+                    assignee: assignee.clone(),
+                    state: AssignmentState::Offered,
+                };
+                if let Err(e) = self.store.commit_assignment(None, entity) {
+                    return self.map_store_error(e, "assignment");
+                }
+                let wo_rev = wo.revision;
+                wo.state = WorkOrderState::Assigned;
+                wo.revision = wo.revision.next();
+                if let Err(e) = self.store.commit_work_order(Some(wo_rev), wo) {
+                    return self.map_store_error(e, "work order");
+                }
+                self.executed(
+                    ReceiptEvent::AssignmentCreated,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    assignment.as_str(),
+                    1,
+                    now,
+                    &format!("work_order={work_order} assignee={assignee}"),
+                )
+            }
+            Command::AcceptAssignment {
+                assignment,
+                expected_revision,
+                ..
+            } => {
+                let mut a: Assignment = load!(
+                    self.store.get_assignment(tenant_id, assignment),
+                    self.store.locate_assignment(assignment),
+                    format!("assignment {assignment}")
+                );
+                subject_check!(Some(&a.assignee));
+                if a.state != AssignmentState::Offered {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("assignment {assignment}"),
+                            detail: format!("state {:?} is not Offered", a.state),
+                        },
+                        now,
+                    );
+                }
+                if a.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("assignment {assignment}"),
+                        expected: expected_revision.0,
+                        actual: a.revision.0,
+                    });
+                }
+                a.state = AssignmentState::Accepted;
+                a.revision = a.revision.next();
+                let new_rev = a.revision.0;
+                if let Err(e) = self
+                    .store
+                    .commit_assignment(Some(*expected_revision), a)
+                {
+                    return self.map_store_error(e, "assignment");
+                }
+                self.executed(
+                    ReceiptEvent::AssignmentAccepted,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    assignment.as_str(),
+                    new_rev,
+                    now,
+                    "",
+                )
+            }
+            Command::CompleteWorkOrder {
+                work_order,
+                assignment,
+                expected_revision,
+                ..
+            } => {
+                let mut wo: WorkOrder = load!(
+                    self.store.get_work_order(tenant_id, work_order),
+                    self.store.locate_work_order(work_order),
+                    format!("work order {work_order}")
+                );
+                let mut a: Assignment = load!(
+                    self.store.get_assignment(tenant_id, assignment),
+                    self.store.locate_assignment(assignment),
+                    format!("assignment {assignment}")
+                );
+                subject_check!(Some(&a.assignee));
+                if a.work_order != *work_order {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("assignment {assignment}"),
+                            detail: "assignment is for a different work order".to_string(),
+                        },
+                        now,
+                    );
+                }
+                if a.state != AssignmentState::Accepted {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("assignment {assignment}"),
+                            detail: format!("state {:?} is not Accepted", a.state),
+                        },
+                        now,
+                    );
+                }
+                if wo.state != WorkOrderState::Assigned {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("work order {work_order}"),
+                            detail: format!("state {:?} is not Assigned", wo.state),
+                        },
+                        now,
+                    );
+                }
+                if wo.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("work order {work_order}"),
+                        expected: expected_revision.0,
+                        actual: wo.revision.0,
+                    });
+                }
+                let a_rev = a.revision;
+                a.state = AssignmentState::Completed;
+                a.revision = a.revision.next();
+                if let Err(e) = self.store.commit_assignment(Some(a_rev), a) {
+                    return self.map_store_error(e, "assignment");
+                }
+                wo.state = WorkOrderState::Completed;
+                wo.revision = wo.revision.next();
+                let new_rev = wo.revision.0;
+                if let Err(e) = self
+                    .store
+                    .commit_work_order(Some(*expected_revision), wo)
+                {
+                    return self.map_store_error(e, "work order");
+                }
+                self.executed(
+                    ReceiptEvent::WorkOrderCompleted,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    work_order.as_str(),
+                    new_rev,
+                    now,
+                    "",
+                )
+            }
+            Command::VerifyWorkOrder {
+                work_order,
+                expected_revision,
+                ..
+            } => {
+                let mut wo: WorkOrder = load!(
+                    self.store.get_work_order(tenant_id, work_order),
+                    self.store.locate_work_order(work_order),
+                    format!("work order {work_order}")
+                );
+                if wo.state != WorkOrderState::Completed {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("work order {work_order}"),
+                            detail: format!("state {:?} is not Completed", wo.state),
+                        },
+                        now,
+                    );
+                }
+                if wo.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("work order {work_order}"),
+                        expected: expected_revision.0,
+                        actual: wo.revision.0,
+                    });
+                }
+                wo.state = WorkOrderState::Verified;
+                wo.revision = wo.revision.next();
+                let new_rev = wo.revision.0;
+                if let Err(e) = self
+                    .store
+                    .commit_work_order(Some(*expected_revision), wo)
+                {
+                    return self.map_store_error(e, "work order");
+                }
+                self.executed(
+                    ReceiptEvent::WorkOrderVerified,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    work_order.as_str(),
+                    new_rev,
+                    now,
+                    "",
+                )
+            }
+            Command::CreateTenant { .. } => {
+                unreachable!("CreateTenant handled by its own path")
+            }
+        }
+    }
+
+    /// The principal's effective capabilities in a tenant: direct
+    /// grants plus the capabilities of every role on every *active*
+    /// membership they hold in the tenant. A suspended membership
+    /// contributes nothing (autopsy row 8: suspension releases the
+    /// member's commitments; authority pauses with it).
+    fn effective_capabilities(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<Capability>, StoreError> {
+        let mut caps = Vec::new();
+        for grant in self.store.grants_for(tenant, person)? {
+            caps.push(grant.capability);
+        }
+        for membership in self.store.memberships_of_person(tenant, person)? {
+            if membership.state != MembershipState::Active {
+                continue;
+            }
+            for role_name in &membership.roles {
+                if let Some(role) = self.store.get_role_by_name(tenant, role_name)? {
+                    caps.extend(role.capabilities.iter().cloned());
+                }
+            }
+        }
+        Ok(caps)
+    }
+
+    fn append_receipt(
+        &mut self,
+        event: ReceiptEvent,
+        tenant: &TenantId,
+        actor: &PersonId,
+        action: &str,
+        entity: &str,
+        revision: u64,
+        now: i64,
+        detail: &str,
+    ) -> Result<Receipt, StoreError> {
+        let existing = self.store.receipts()?;
+        let (seq, prev) = match existing.last() {
+            Some(r) => (r.seq + 1, r.id.clone()),
+            None => (0, "GENESIS".to_string()),
+        };
+        let id = Receipt::compute_id(
+            seq, &prev, event, tenant, actor, action, entity, revision, now, detail,
+        );
+        let receipt = Receipt {
+            seq,
+            id,
+            prev,
+            event,
+            tenant: tenant.clone(),
+            actor: actor.clone(),
+            action: action.to_string(),
+            entity: entity.to_string(),
+            revision,
+            timestamp: now,
+            detail: detail.to_string(),
+        };
+        self.store.append_receipt(receipt.clone())?;
+        Ok(receipt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn executed(
+        &mut self,
+        event: ReceiptEvent,
+        tenant: &TenantId,
+        principal: &AuthenticatedPrincipal,
+        cmd: &Command,
+        entity: &str,
+        revision: u64,
+        now: i64,
+        detail: &str,
+    ) -> ExecutionOutcome {
+        match self.append_receipt(
+            event,
+            tenant,
+            &principal.person_id,
+            cmd.required_capability().action,
+            entity,
+            revision,
+            now,
+            detail,
+        ) {
+            Ok(r) => ExecutionOutcome::Executed(r),
+            Err(e) => ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                "{e:?}"
+            ))),
+        }
+    }
+
+    /// Record a denial on the tenant's chain (best effort: if the
+    /// log itself is failing, the denial still stands) and return it.
+    fn deny_receipted(
+        &mut self,
+        tenant: &TenantId,
+        principal: Option<&AuthenticatedPrincipal>,
+        cmd: &Command,
+        reason: DenyReason,
+        now: i64,
+    ) -> ExecutionOutcome {
+        let actor = principal
+            .map(|p| p.person_id.clone())
+            .unwrap_or_else(|| PersonId::new("unauthenticated"));
+        let _ = self.append_receipt(
+            ReceiptEvent::AuthorizationDenied,
+            tenant,
+            &actor,
+            cmd.required_capability().action,
+            "",
+            0,
+            now,
+            &format!("{reason:?}"),
+        );
+        ExecutionOutcome::Denied(reason)
+    }
+
+    fn unknown_store(&self, e: StoreError) -> ExecutionOutcome {
+        ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+    }
+
+    fn map_store_error(&self, e: StoreError, what: &str) -> ExecutionOutcome {
+        match e {
+            StoreError::RevisionConflict {
+                expected, actual, ..
+            } => ExecutionOutcome::Conflict(RevisionConflict {
+                entity: what.to_string(),
+                expected,
+                actual,
+            }),
+            StoreError::AlreadyExists { entity } => {
+                ExecutionOutcome::Denied(DenyReason::AlreadyExists { entity })
+            }
+            StoreError::Unavailable(detail) => {
+                ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(detail))
+            }
+        }
+    }
+}
+
+/// Materialise a `Role` entity from a tenant configuration
+/// definition. Subject scope comes from the definition: roles that
+/// may act on any subject get `Any`; the rest get `SelfOnly`
+/// (which constrains only subject-bearing commands).
+fn materialise_role(tenant: &TenantId, def: &RoleDefinition) -> crate::capability::Role {
+    let subject_scope = if def.any_subject {
+        crate::capability::SubjectScope::Any
+    } else {
+        crate::capability::SubjectScope::SelfOnly
+    };
+    let capabilities = def
+        .capability_actions
+        .iter()
+        .map(|action| Capability {
+            action: action.clone(),
+            object_type: object_type_for_action(action)
+                .unwrap_or("Unknown")
+                .to_string(),
+            object_scope: crate::capability::ObjectScope::Any,
+            subject_scope: subject_scope.clone(),
+            tenant_scope: tenant.clone(),
+            mutation_class: MutationClass::Write,
+            constraints: Default::default(),
+            expiry: None,
+        })
+        .collect();
+    crate::capability::Role {
+        id: RoleId::new(format!("{}/{}", tenant.as_str(), def.name)),
+        tenant: tenant.clone(),
+        revision: Revision::initial(),
+        name: def.name.clone(),
+        capabilities,
+    }
+}
+
+/// The id of the entity a command primarily acts on (for object
+/// scope checks).
+fn command_object_id(cmd: &Command) -> String {
+    match cmd {
+        Command::CreateTenant { tenant, .. } => tenant.to_string(),
+        Command::CreatePerson { person, .. } => person.to_string(),
+        Command::CreateOrganization { organization, .. } => organization.to_string(),
+        Command::GrantMembership { membership, .. } => membership.to_string(),
+        Command::AssignRole { membership, .. } => membership.to_string(),
+        Command::CreateProject { project, .. } => project.to_string(),
+        Command::CreateWorkOrder { work_order, .. } => work_order.to_string(),
+        Command::AssignWorkOrder { work_order, .. } => work_order.to_string(),
+        Command::AcceptAssignment { assignment, .. } => assignment.to_string(),
+        Command::CompleteWorkOrder { work_order, .. } => work_order.to_string(),
+        Command::VerifyWorkOrder { work_order, .. } => work_order.to_string(),
+    }
+}
+
+/// The subject a command carries on its face, when it has one
+/// (no state load needed). Subject-bearing commands whose subject
+/// lives in state (accept / complete / assign-role) are checked
+/// again in the kernel-authorization stage.
+fn command_carried_subject(cmd: &Command) -> Option<&PersonId> {
+    match cmd {
+        Command::GrantMembership { person, .. } => Some(person),
+        _ => None,
+    }
+}
+
+/// Full capability check with the state-loaded subject, for the
+/// kernel-authorization stage.
+fn subject_permitted(
+    candidates: &[&Capability],
+    cmd: &Command,
+    tenant: &TenantId,
+    principal: &AuthenticatedPrincipal,
+    subject: Option<&PersonId>,
+    now: i64,
+) -> bool {
+    let required = cmd.required_capability();
+    let req = CapabilityRequest {
+        action: required.action,
+        object_type: required.object_type,
+        object_id: Some(&command_object_id(cmd)),
+        subject,
+        tenant,
+        principal: &principal.person_id,
+        now,
+    };
+    candidates.iter().any(|c| c.permits(&req))
+}

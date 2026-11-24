@@ -1,0 +1,833 @@
+//! Storage adapters for Civic OS Phase 1 (mission §9).
+//!
+//! Two adapters behind civic-core's narrow repository traits:
+//!
+//! - `MemoryStore` — in-memory; honest limitation, stated like the
+//!   fabric's kv-store states its own: state is lost on restart.
+//! - `AppendLogStore` — the same state, with every committed
+//!   mutation appended as one canonical JSON line to a log file;
+//!   opening the log replays it. This is the ref-ledger-append
+//!   pattern (005 §10) applied to entity state.
+//!
+//! Both are tenant-fenced by construction (every query takes a
+//! tenant) and enforce expected-revision commits atomically
+//! (single-threaded `&mut self` commit = the transaction).
+
+use civic_core::capability::{CapabilityGrant, Membership, Role};
+use civic_core::domain::{Assignment, Organization, Project, WorkOrder};
+use civic_core::id::{
+    AssignmentId, MembershipId, OrganizationId, PersonId, ProjectId, Revision, RoleId, TenantId,
+    WorkOrderId,
+};
+use civic_core::identity::{IdentityBinding, Person};
+use civic_core::receipt::Receipt;
+use civic_core::store::{
+    AssignmentStore, GrantStore, IdentityBindingStore, MembershipStore, OrganizationStore,
+    PersonStore, ProjectStore, ReceiptStore, Repository, RoleStore, StoreCapabilities,
+    StoreError, TenantStore, WorkOrderStore,
+};
+use civic_core::tenant::Tenant;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::PathBuf;
+
+type Key = (String, String);
+
+fn key(tenant: &TenantId, id: &str) -> Key {
+    (tenant.0.clone(), id.to_string())
+}
+
+fn check_commit(
+    existing_rev: Option<Revision>,
+    expected: Option<Revision>,
+    entity: &str,
+) -> Result<(), StoreError> {
+    match (existing_rev, expected) {
+        (Some(_), None) => Err(StoreError::AlreadyExists {
+            entity: entity.to_string(),
+        }),
+        (Some(actual), Some(exp)) if actual != exp => Err(StoreError::RevisionConflict {
+            entity: entity.to_string(),
+            expected: exp.0,
+            actual: actual.0,
+        }),
+        (None, Some(exp)) => Err(StoreError::RevisionConflict {
+            entity: entity.to_string(),
+            expected: exp.0,
+            actual: 0,
+        }),
+        _ => Ok(()),
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryStore {
+    tenants: BTreeMap<String, Tenant>,
+    persons: BTreeMap<Key, Person>,
+    bindings: BTreeMap<Key, IdentityBinding>,
+    organizations: BTreeMap<Key, Organization>,
+    memberships: BTreeMap<Key, Membership>,
+    roles: BTreeMap<Key, Role>,
+    grants: Vec<CapabilityGrant>,
+    projects: BTreeMap<Key, Project>,
+    work_orders: BTreeMap<Key, WorkOrder>,
+    assignments: BTreeMap<Key, Assignment>,
+    receipts: Vec<Receipt>,
+    advertised: Option<StoreCapabilities>,
+}
+
+impl MemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A store that advertises the given capabilities. Exists so a
+    /// deployment wrapper — and the ST-02 test — can present an
+    /// adapter whose advertisement the kernel must refuse at bind
+    /// time (§9: a backend that cannot provide an invariant cannot
+    /// advertise the capability). The store's *behaviour* is
+    /// unchanged; the advertisement is what bind checks.
+    pub fn advertising(capabilities: StoreCapabilities) -> Self {
+        Self {
+            advertised: Some(capabilities),
+            ..Self::default()
+        }
+    }
+
+    /// sha256 over a canonical serialisation of the entire store.
+    /// Tests use it to prove a denied command left the store
+    /// byte-identical (ST-01).
+    pub fn digest(&self) -> String {
+        let snapshot = serde_json::json!({
+            "tenants": self.tenants.values().collect::<Vec<_>>(),
+            "persons": self.persons.values().collect::<Vec<_>>(),
+            "bindings": self.bindings.values().collect::<Vec<_>>(),
+            "organizations": self.organizations.values().collect::<Vec<_>>(),
+            "memberships": self.memberships.values().collect::<Vec<_>>(),
+            "roles": self.roles.values().collect::<Vec<_>>(),
+            "grants": self.grants,
+            "projects": self.projects.values().collect::<Vec<_>>(),
+            "work_orders": self.work_orders.values().collect::<Vec<_>>(),
+            "assignments": self.assignments.values().collect::<Vec<_>>(),
+            "receipts": self.receipts,
+        });
+        hex::encode(Sha256::digest(
+            serde_json::to_string(&snapshot)
+                .expect("store snapshot serialises")
+                .as_bytes(),
+        ))
+    }
+}
+
+impl TenantStore for MemoryStore {
+    fn capabilities(&self) -> StoreCapabilities {
+        self.advertised.unwrap_or(StoreCapabilities {
+            tenant_fenced: true,
+            revision_checked_commits: true,
+        })
+    }
+    fn get_tenant(&self, id: &TenantId) -> Result<Option<Tenant>, StoreError> {
+        Ok(self.tenants.get(&id.0).cloned())
+    }
+    fn commit_tenant(
+        &mut self,
+        expected: Option<Revision>,
+        tenant: Tenant,
+    ) -> Result<(), StoreError> {
+        check_commit(
+            self.tenants.get(&tenant.id.0).map(|t| t.revision),
+            expected,
+            "tenant",
+        )?;
+        self.tenants.insert(tenant.id.0.clone(), tenant);
+        Ok(())
+    }
+}
+
+impl PersonStore for MemoryStore {
+    fn get_person(
+        &self,
+        tenant: &TenantId,
+        id: &PersonId,
+    ) -> Result<Option<Person>, StoreError> {
+        Ok(self.persons.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_person(&self, id: &PersonId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .persons
+            .values()
+            .find(|p| p.id == *id)
+            .map(|p| p.tenant.clone()))
+    }
+    fn commit_person(
+        &mut self,
+        expected: Option<Revision>,
+        person: Person,
+    ) -> Result<(), StoreError> {
+        let k = key(&person.tenant, person.id.as_str());
+        check_commit(self.persons.get(&k).map(|p| p.revision), expected, "person")?;
+        self.persons.insert(k, person);
+        Ok(())
+    }
+}
+
+impl IdentityBindingStore for MemoryStore {
+    fn get_binding(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+    ) -> Result<Option<IdentityBinding>, StoreError> {
+        Ok(self.bindings.get(&key(tenant, id)).cloned())
+    }
+    fn commit_binding(
+        &mut self,
+        expected: Option<Revision>,
+        binding: IdentityBinding,
+    ) -> Result<(), StoreError> {
+        let k = key(&binding.tenant, &binding.id.clone());
+        check_commit(self.bindings.get(&k).map(|b| b.revision), expected, "binding")?;
+        self.bindings.insert(k, binding);
+        Ok(())
+    }
+    fn bindings_for_person(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<IdentityBinding>, StoreError> {
+        Ok(self
+            .bindings
+            .values()
+            .filter(|b| b.tenant == *tenant && b.person == *person)
+            .cloned()
+            .collect())
+    }
+}
+
+impl OrganizationStore for MemoryStore {
+    fn get_organization(
+        &self,
+        tenant: &TenantId,
+        id: &OrganizationId,
+    ) -> Result<Option<Organization>, StoreError> {
+        Ok(self.organizations.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_organization(
+        &self,
+        id: &OrganizationId,
+    ) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .organizations
+            .values()
+            .find(|o| o.id == *id)
+            .map(|o| o.tenant.clone()))
+    }
+    fn commit_organization(
+        &mut self,
+        expected: Option<Revision>,
+        org: Organization,
+    ) -> Result<(), StoreError> {
+        let k = key(&org.tenant, org.id.as_str());
+        check_commit(
+            self.organizations.get(&k).map(|o| o.revision),
+            expected,
+            "organization",
+        )?;
+        self.organizations.insert(k, org);
+        Ok(())
+    }
+}
+
+impl MembershipStore for MemoryStore {
+    fn get_membership(
+        &self,
+        tenant: &TenantId,
+        id: &MembershipId,
+    ) -> Result<Option<Membership>, StoreError> {
+        Ok(self.memberships.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_membership(&self, id: &MembershipId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .memberships
+            .values()
+            .find(|m| m.id == *id)
+            .map(|m| m.tenant.clone()))
+    }
+    fn memberships_of_person(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<Membership>, StoreError> {
+        Ok(self
+            .memberships
+            .values()
+            .filter(|m| m.tenant == *tenant && m.person == *person)
+            .cloned()
+            .collect())
+    }
+    fn commit_membership(
+        &mut self,
+        expected: Option<Revision>,
+        membership: Membership,
+    ) -> Result<(), StoreError> {
+        let k = key(&membership.tenant, membership.id.as_str());
+        check_commit(
+            self.memberships.get(&k).map(|m| m.revision),
+            expected,
+            "membership",
+        )?;
+        self.memberships.insert(k, membership);
+        Ok(())
+    }
+}
+
+impl RoleStore for MemoryStore {
+    fn get_role_by_name(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<Option<Role>, StoreError> {
+        Ok(self.roles.get(&key(tenant, name)).cloned())
+    }
+    fn get_role(&self, tenant: &TenantId, id: &RoleId) -> Result<Option<Role>, StoreError> {
+        Ok(self
+            .roles
+            .values()
+            .find(|r| r.tenant == *tenant && r.id == *id)
+            .cloned())
+    }
+    fn commit_role(&mut self, expected: Option<Revision>, role: Role) -> Result<(), StoreError> {
+        let k = key(&role.tenant, &role.name.clone());
+        check_commit(self.roles.get(&k).map(|r| r.revision), expected, "role")?;
+        self.roles.insert(k, role);
+        Ok(())
+    }
+}
+
+impl GrantStore for MemoryStore {
+    fn grants_for(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<CapabilityGrant>, StoreError> {
+        Ok(self
+            .grants
+            .iter()
+            .filter(|g| g.tenant == *tenant && g.person == *person)
+            .cloned()
+            .collect())
+    }
+    fn all_grants(&self) -> Result<Vec<CapabilityGrant>, StoreError> {
+        Ok(self.grants.clone())
+    }
+    fn add_grant(&mut self, grant: CapabilityGrant) -> Result<(), StoreError> {
+        self.grants.push(grant);
+        Ok(())
+    }
+}
+
+impl ProjectStore for MemoryStore {
+    fn get_project(
+        &self,
+        tenant: &TenantId,
+        id: &ProjectId,
+    ) -> Result<Option<Project>, StoreError> {
+        Ok(self.projects.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_project(&self, id: &ProjectId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .projects
+            .values()
+            .find(|p| p.id == *id)
+            .map(|p| p.tenant.clone()))
+    }
+    fn commit_project(
+        &mut self,
+        expected: Option<Revision>,
+        project: Project,
+    ) -> Result<(), StoreError> {
+        let k = key(&project.tenant, project.id.as_str());
+        check_commit(
+            self.projects.get(&k).map(|p| p.revision),
+            expected,
+            "project",
+        )?;
+        self.projects.insert(k, project);
+        Ok(())
+    }
+}
+
+impl WorkOrderStore for MemoryStore {
+    fn get_work_order(
+        &self,
+        tenant: &TenantId,
+        id: &WorkOrderId,
+    ) -> Result<Option<WorkOrder>, StoreError> {
+        Ok(self.work_orders.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_work_order(&self, id: &WorkOrderId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .work_orders
+            .values()
+            .find(|w| w.id == *id)
+            .map(|w| w.tenant.clone()))
+    }
+    fn commit_work_order(
+        &mut self,
+        expected: Option<Revision>,
+        work_order: WorkOrder,
+    ) -> Result<(), StoreError> {
+        let k = key(&work_order.tenant, work_order.id.as_str());
+        check_commit(
+            self.work_orders.get(&k).map(|w| w.revision),
+            expected,
+            "work order",
+        )?;
+        self.work_orders.insert(k, work_order);
+        Ok(())
+    }
+}
+
+impl AssignmentStore for MemoryStore {
+    fn get_assignment(
+        &self,
+        tenant: &TenantId,
+        id: &AssignmentId,
+    ) -> Result<Option<Assignment>, StoreError> {
+        Ok(self.assignments.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_assignment(&self, id: &AssignmentId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .assignments
+            .values()
+            .find(|a| a.id == *id)
+            .map(|a| a.tenant.clone()))
+    }
+    fn commit_assignment(
+        &mut self,
+        expected: Option<Revision>,
+        assignment: Assignment,
+    ) -> Result<(), StoreError> {
+        let k = key(&assignment.tenant, assignment.id.as_str());
+        check_commit(
+            self.assignments.get(&k).map(|a| a.revision),
+            expected,
+            "assignment",
+        )?;
+        self.assignments.insert(k, assignment);
+        Ok(())
+    }
+}
+
+impl ReceiptStore for MemoryStore {
+    fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
+        Ok(self.receipts.clone())
+    }
+    fn append_receipt(&mut self, receipt: Receipt) -> Result<(), StoreError> {
+        self.receipts.push(receipt);
+        Ok(())
+    }
+}
+
+impl Repository for MemoryStore {}
+
+/// Append-log adapter: a `MemoryStore` whose every committed
+/// mutation is also written as one JSON line to a log file.
+/// Opening an existing log replays it into memory.
+pub struct AppendLogStore {
+    inner: MemoryStore,
+    writer: BufWriter<std::fs::File>,
+    #[allow(dead_code)]
+    path: PathBuf,
+}
+
+impl AppendLogStore {
+    pub fn open(path: PathBuf) -> Result<Self, StoreError> {
+        let mut inner = MemoryStore::new();
+        if path.exists() {
+            let file = std::fs::File::open(&path)
+                .map_err(|e| StoreError::Unavailable(format!("open log: {e}")))?;
+            for line in BufReader::new(file).lines() {
+                let line = line.map_err(|e| StoreError::Unavailable(format!("read log: {e}")))?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                replay_line(&mut inner, &line)?;
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| StoreError::Unavailable(format!("open log for append: {e}")))?;
+        Ok(Self {
+            inner,
+            writer: BufWriter::new(file),
+            path,
+        })
+    }
+
+    pub fn digest(&self) -> String {
+        self.inner.digest()
+    }
+
+    fn log(&mut self, op: &str, entity: serde_json::Value) -> Result<(), StoreError> {
+        let line = serde_json::json!({ "op": op, "entity": entity });
+        writeln!(self.writer, "{}", serde_json::to_string(&line).expect("log line"))
+            .and_then(|_| self.writer.flush())
+            .map_err(|e| StoreError::Unavailable(format!("write log: {e}")))
+    }
+}
+
+fn expected_for(revision: Revision) -> Option<Revision> {
+    if revision.0 <= 1 {
+        None
+    } else {
+        Some(Revision(revision.0 - 1))
+    }
+}
+
+fn entity_from<T: serde::de::DeserializeOwned>(
+    e: &serde_json::Value,
+) -> Result<T, StoreError> {
+    serde_json::from_value(e.clone())
+        .map_err(|x| StoreError::Unavailable(format!("log entity: {x}")))
+}
+
+fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
+    let v: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| StoreError::Unavailable(format!("log parse: {e}")))?;
+    let op = v["op"].as_str().unwrap_or("");
+    let entity = &v["entity"];
+    match op {
+        "put_tenant" => {
+            let t: Tenant = entity_from(entity)?;
+            inner.commit_tenant(expected_for(t.revision), t)
+        }
+        "put_person" => {
+            let p: Person = entity_from(entity)?;
+            inner.commit_person(expected_for(p.revision), p)
+        }
+        "put_binding" => {
+            let b: IdentityBinding = entity_from(entity)?;
+            inner.commit_binding(expected_for(b.revision), b)
+        }
+        "put_organization" => {
+            let o: Organization = entity_from(entity)?;
+            inner.commit_organization(expected_for(o.revision), o)
+        }
+        "put_membership" => {
+            let m: Membership = entity_from(entity)?;
+            inner.commit_membership(expected_for(m.revision), m)
+        }
+        "put_role" => {
+            let r: Role = entity_from(entity)?;
+            inner.commit_role(expected_for(r.revision), r)
+        }
+        "add_grant" => {
+            let g: CapabilityGrant = entity_from(entity)?;
+            inner.add_grant(g)
+        }
+        "put_project" => {
+            let p: Project = entity_from(entity)?;
+            inner.commit_project(expected_for(p.revision), p)
+        }
+        "put_work_order" => {
+            let w: WorkOrder = entity_from(entity)?;
+            inner.commit_work_order(expected_for(w.revision), w)
+        }
+        "put_assignment" => {
+            let a: Assignment = entity_from(entity)?;
+            inner.commit_assignment(expected_for(a.revision), a)
+        }
+        "append_receipt" => {
+            let r: Receipt = entity_from(entity)?;
+            inner.append_receipt(r)
+        }
+        other => Err(StoreError::Unavailable(format!(
+            "unknown log op {other}"
+        ))),
+    }
+}
+
+macro_rules! delegate {
+    ($this:expr, $op:expr, $entity:expr, $call:expr) => {{
+        let result = $call;
+        if result.is_ok() {
+            let logged = $this.log($op, serde_json::to_value(&$entity).expect("entity"));
+            if let Err(e) = logged {
+                return Err(e);
+            }
+        }
+        result
+    }};
+}
+
+impl TenantStore for AppendLogStore {
+    fn capabilities(&self) -> StoreCapabilities {
+        self.inner.capabilities()
+    }
+    fn get_tenant(&self, id: &TenantId) -> Result<Option<Tenant>, StoreError> {
+        self.inner.get_tenant(id)
+    }
+    fn commit_tenant(
+        &mut self,
+        expected: Option<Revision>,
+        tenant: Tenant,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_tenant",
+            tenant,
+            self.inner.commit_tenant(expected, tenant.clone())
+        )
+    }
+}
+
+impl PersonStore for AppendLogStore {
+    fn get_person(
+        &self,
+        tenant: &TenantId,
+        id: &PersonId,
+    ) -> Result<Option<Person>, StoreError> {
+        self.inner.get_person(tenant, id)
+    }
+    fn locate_person(&self, id: &PersonId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_person(id)
+    }
+    fn commit_person(
+        &mut self,
+        expected: Option<Revision>,
+        person: Person,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_person",
+            person,
+            self.inner.commit_person(expected, person.clone())
+        )
+    }
+}
+
+impl IdentityBindingStore for AppendLogStore {
+    fn get_binding(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+    ) -> Result<Option<IdentityBinding>, StoreError> {
+        self.inner.get_binding(tenant, id)
+    }
+    fn commit_binding(
+        &mut self,
+        expected: Option<Revision>,
+        binding: IdentityBinding,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_binding",
+            binding,
+            self.inner.commit_binding(expected, binding.clone())
+        )
+    }
+    fn bindings_for_person(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<IdentityBinding>, StoreError> {
+        self.inner.bindings_for_person(tenant, person)
+    }
+}
+
+impl OrganizationStore for AppendLogStore {
+    fn get_organization(
+        &self,
+        tenant: &TenantId,
+        id: &OrganizationId,
+    ) -> Result<Option<Organization>, StoreError> {
+        self.inner.get_organization(tenant, id)
+    }
+    fn locate_organization(
+        &self,
+        id: &OrganizationId,
+    ) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_organization(id)
+    }
+    fn commit_organization(
+        &mut self,
+        expected: Option<Revision>,
+        org: Organization,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_organization",
+            org,
+            self.inner.commit_organization(expected, org.clone())
+        )
+    }
+}
+
+impl MembershipStore for AppendLogStore {
+    fn get_membership(
+        &self,
+        tenant: &TenantId,
+        id: &MembershipId,
+    ) -> Result<Option<Membership>, StoreError> {
+        self.inner.get_membership(tenant, id)
+    }
+    fn locate_membership(&self, id: &MembershipId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_membership(id)
+    }
+    fn memberships_of_person(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<Membership>, StoreError> {
+        self.inner.memberships_of_person(tenant, person)
+    }
+    fn commit_membership(
+        &mut self,
+        expected: Option<Revision>,
+        membership: Membership,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_membership",
+            membership,
+            self.inner.commit_membership(expected, membership.clone())
+        )
+    }
+}
+
+impl RoleStore for AppendLogStore {
+    fn get_role_by_name(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<Option<Role>, StoreError> {
+        self.inner.get_role_by_name(tenant, name)
+    }
+    fn get_role(&self, tenant: &TenantId, id: &RoleId) -> Result<Option<Role>, StoreError> {
+        self.inner.get_role(tenant, id)
+    }
+    fn commit_role(&mut self, expected: Option<Revision>, role: Role) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_role",
+            role,
+            self.inner.commit_role(expected, role.clone())
+        )
+    }
+}
+
+impl GrantStore for AppendLogStore {
+    fn grants_for(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+    ) -> Result<Vec<CapabilityGrant>, StoreError> {
+        self.inner.grants_for(tenant, person)
+    }
+    fn all_grants(&self) -> Result<Vec<CapabilityGrant>, StoreError> {
+        self.inner.all_grants()
+    }
+    fn add_grant(&mut self, grant: CapabilityGrant) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "add_grant",
+            grant,
+            self.inner.add_grant(grant.clone())
+        )
+    }
+}
+
+impl ProjectStore for AppendLogStore {
+    fn get_project(
+        &self,
+        tenant: &TenantId,
+        id: &ProjectId,
+    ) -> Result<Option<Project>, StoreError> {
+        self.inner.get_project(tenant, id)
+    }
+    fn locate_project(&self, id: &ProjectId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_project(id)
+    }
+    fn commit_project(
+        &mut self,
+        expected: Option<Revision>,
+        project: Project,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_project",
+            project,
+            self.inner.commit_project(expected, project.clone())
+        )
+    }
+}
+
+impl WorkOrderStore for AppendLogStore {
+    fn get_work_order(
+        &self,
+        tenant: &TenantId,
+        id: &WorkOrderId,
+    ) -> Result<Option<WorkOrder>, StoreError> {
+        self.inner.get_work_order(tenant, id)
+    }
+    fn locate_work_order(&self, id: &WorkOrderId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_work_order(id)
+    }
+    fn commit_work_order(
+        &mut self,
+        expected: Option<Revision>,
+        work_order: WorkOrder,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_work_order",
+            work_order,
+            self.inner.commit_work_order(expected, work_order.clone())
+        )
+    }
+}
+
+impl AssignmentStore for AppendLogStore {
+    fn get_assignment(
+        &self,
+        tenant: &TenantId,
+        id: &AssignmentId,
+    ) -> Result<Option<Assignment>, StoreError> {
+        self.inner.get_assignment(tenant, id)
+    }
+    fn locate_assignment(&self, id: &AssignmentId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_assignment(id)
+    }
+    fn commit_assignment(
+        &mut self,
+        expected: Option<Revision>,
+        assignment: Assignment,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_assignment",
+            assignment,
+            self.inner.commit_assignment(expected, assignment.clone())
+        )
+    }
+}
+
+impl ReceiptStore for AppendLogStore {
+    fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
+        self.inner.receipts()
+    }
+    fn append_receipt(&mut self, receipt: Receipt) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "append_receipt",
+            receipt,
+            self.inner.append_receipt(receipt.clone())
+        )
+    }
+}
+
+impl Repository for AppendLogStore {}
