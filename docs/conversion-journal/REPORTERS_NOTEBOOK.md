@@ -1440,3 +1440,59 @@ export of HEAD + this lane's patch only — fmt clean,
 clippy clean, 182/182 across 48 suites. Both commits
 went through temporary indexes holding only this
 lane's paths; the shared index was never staged.
+
+## Follow-up — the combined opening: organelles + mesh (2026-11-24)
+
+Follow-up 14's unbuilt list named it plainly: "A
+constructor serving organelles AND mesh at once is not
+built." This lane went in expecting a composition
+problem and found there wasn't one. `start_impl` has
+taken the two openings as independent options since
+the second of them landed — an identity binds the
+kernel through `bind_mesh`, bindings validate against
+the organelle host's live manifests, and neither
+choice touches the other's machinery. Each public
+constructor just passed one option as `None`. The
+build is a fourth constructor that passes both
+(`start_with_organelles_and_mesh`, commit 8a67794)
+and the tests that prove the composition behaves:
+both orders, exact chain accounting on both nodes,
+and the two gates checked against each other's
+presence — dave's expired capability refuses at
+minting on a mesh node, and a third node's genuine,
+validly signed operation is `RejectedRemote` on a
+deployment with a tools surface, its non-application
+proven functionally (author the same person locally
+afterwards and it executes; an applied import would
+have made it deny).
+
+Two things this lane got wrong on the way, kept
+because they're the instructive parts. First, its own
+test asserted a rejected import would leave the
+receiver's chain untouched; the chain grows by
+exactly one receipt, because Phase 10 receipts its
+verdicts — the test was wrong about the design, and
+now states it. Second, the staged commit blob was
+first built on a HEAD that follow-ups 15 and 18 then
+landed past; committing it would have reverted their
+lib.rs work. Re-extracting HEAD and comparing hashes
+caught it — the rebuilt blob is byte-identical to the
+gated worktree file (sha256 740996a1…), which is also
+what let the lane sign lib.rs with a clear conscience.
+
+The gates took most of the session's wall time, and
+the journal says why without varnish: six lanes,
+1.5 shared CPUs, a build lock, `--jobs 1` everywhere.
+One run died in a runtime restart, one script was
+SIGTERMed in the queue; both were re-run from durable
+logs. The workspace clippy gate stood blocked on one
+sibling lint (fu18's, since fixed in 707411e); the
+scoped run for this crate is clean, and the numbers
+in the journal are exactly the runs that completed —
+44 tests across civic-host and civic-tools, plus
+fu15's and fu18's green runs over the same tree.
+What remains unbuilt is the consumer: `civic serve`
+still cannot link organelles, because no bindings
+configuration source exists. That's a deployment
+design question, and the journal names it rather
+than inventing one.
