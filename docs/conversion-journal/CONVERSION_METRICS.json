@@ -1,43 +1,60 @@
 {
-  "as_of_ledger_timestamp": "2026-11-24T09:37:00Z",
+  "as_of_ledger_timestamp": "2026-11-24T10:56:19Z",
   "blog_facts": {
     "disproven": 2,
-    "proven_resolved": 15,
+    "proven_resolved": 25,
     "proven_unresolved": 0,
     "unknown": 5
   },
   "conversion_ratio": "UNKNOWN (denominator is source LOC)",
   "crates": {
     "civic-core": {
-      "src_loc": 11004,
-      "test_functions": 0,
+      "src_loc": 12370,
+      "test_functions": 3,
       "test_loc": 0
     },
     "civic-host": {
-      "src_loc": 768,
-      "test_functions": 12,
-      "test_loc": 1540
+      "src_loc": 1286,
+      "test_functions": 20,
+      "test_loc": 2087
+    },
+    "civic-organelle": {
+      "src_loc": 475,
+      "test_functions": 11,
+      "test_loc": 368
     },
     "civic-project": {
       "src_loc": 848,
       "test_functions": 5,
       "test_loc": 729
     },
+    "civic-skin": {
+      "src_loc": 409,
+      "test_functions": 5,
+      "test_loc": 598
+    },
     "civic-store": {
-      "src_loc": 3032,
-      "test_functions": 96,
-      "test_loc": 11358
+      "src_loc": 3185,
+      "test_functions": 111,
+      "test_loc": 13237
     },
     "civic-tools": {
-      "src_loc": 1322,
-      "test_functions": 6,
-      "test_loc": 421
+      "src_loc": 2811,
+      "test_functions": 14,
+      "test_loc": 1446
     }
   },
-  "git_commits": 84,
-  "head": "5ba28dc",
+  "git_commits": 100,
+  "head": "0503cde",
   "ledger_receipts_by_actor": {
+    "followup11-lane-skin": 3,
+    "followup13-lane-report-refresh": 2,
+    "followup2-lane-cli": 3,
     "followup3-organelle-binding": 2,
+    "followup4-host-organelle-wiring": 2,
+    "followup6-lane-relationships": 3,
+    "followup8-lane-load": 3,
+    "followup9-lane-mesh-pair": 4,
     "hr2a-fix-lane": 2,
     "phase0-lane1-source-census": 6,
     "phase0-lane2-domain-autopsy": 59,
@@ -57,10 +74,11 @@
     "phase9-lane-local": 4
   },
   "ledger_receipts_by_type": {
-    "ADAPTER_CREATED": 5,
+    "ADAPTER_CREATED": 11,
     "BENCHMARK_RUN": 1,
     "COMMAND_DEFINED": 8,
-    "COMMIT_CREATED": 15,
+    "COMMIT_CREATED": 21,
+    "DECISION_RECORDED": 1,
     "DOMAIN_CONCEPT_IDENTIFIED": 52,
     "DOMAIN_CONCEPT_REJECTED": 6,
     "HOSTILE_REVIEW_FINDING": 1,
@@ -71,10 +89,10 @@
     "SECURITY_FAULT_ELIMINATED": 11,
     "SECURITY_FIX": 1,
     "SOURCE_INSPECTED": 18,
-    "TEST_PASSED": 16,
+    "TEST_PASSED": 23,
     "TEST_WRITTEN": 2
   },
-  "ledger_receipts_total": 174,
+  "ledger_receipts_total": 194,
   "security_transformation_states": {
     "ST-01": "PROVEN",
     "ST-02": "PROVEN",
@@ -86,7 +104,7 @@
     "ST-09": "PROVEN"
   },
   "source_loc": "UNKNOWN (source repository dark since Phase 0 census; never measured, never estimated)",
-  "total_src_loc": 16974,
-  "total_test_functions_static_count": 119,
-  "total_test_loc": 14048
+  "total_src_loc": 21384,
+  "total_test_functions_static_count": 169,
+  "total_test_loc": 18465
 }
