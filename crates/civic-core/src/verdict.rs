@@ -50,6 +50,13 @@ pub enum DenyReason {
     QuantityExhausted { entity: String, remaining: u64 },
     /// Tenant configuration is invalid (e.g. admin role undefined).
     Configuration(String),
+    /// No grant gives the principal access to this private file
+    /// (Phase 5). File access is grant-based, not
+    /// capability-based, so a capability denial would
+    /// misdescribe it: the principal may be fully authenticated
+    /// and capable, and still hold no grant for this reference
+    /// (ST-04).
+    FileAccessDenied { entity: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,4 +107,21 @@ impl ExecutionOutcome {
     pub fn is_executed(&self) -> bool {
         matches!(self, ExecutionOutcome::Executed(_))
     }
+}
+
+/// The outcome of a kernel read-authorization question (Phase
+/// 5: file access, submission answers). Reads never mutate and
+/// never receipt, but they are answered by the kernel — from
+/// grants and capabilities, not by handing clients the store —
+/// and they fail closed: only `Granted` yields the protected
+/// data, `Unknown` yields nothing (§23), and a cross-tenant
+/// target is a boundary violation, not an empty result (§3).
+/// A capability-less read attempt is `Denied`, a distinct fact
+/// from "no such entity": the two are never collapsed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadOutcome<T> {
+    Granted(T),
+    Denied(DenyReason),
+    Unknown(UnknownReason),
+    BoundaryViolation(BoundaryViolation),
 }

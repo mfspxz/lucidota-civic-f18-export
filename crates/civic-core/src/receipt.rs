@@ -83,6 +83,25 @@ pub enum ReceiptEvent {
     /// Phase 4: an inventory observation was recorded. Evidence
     /// only: the act mutates no need, offer, or commitment.
     ObservationRecorded,
+    /// Phase 5: a form was defined or redefined. The detail
+    /// records the definition revision minted — one act may
+    /// create the form (revision 1) or extend its history.
+    FormDefined,
+    /// Phase 5: a submission was filed against a form's pinned
+    /// definition revision.
+    FormSubmitted,
+    /// Phase 5: a submission was reviewed. The detail records
+    /// the decision and, for a decline, the reason.
+    SubmissionReviewed,
+    /// Phase 5: a private file reference was attached. The
+    /// receipt records the reference and its content digest —
+    /// never a URL, because none exists.
+    FileAttached,
+    /// Phase 5: access to a private file was granted to one
+    /// person.
+    FileAccessGranted,
+    /// Phase 5: a file access grant was revoked.
+    FileAccessRevoked,
     /// An authorized-context command was denied. Carries the reason
     /// in the receipt's `detail`.
     AuthorizationDenied,

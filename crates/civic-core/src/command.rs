@@ -11,11 +11,12 @@
 
 use crate::domain::DependencyKind;
 use crate::events::MAX_OCCURRENCES;
+use crate::forms::{FileAttachment, FormFieldDefinition, ReviewDecision};
 use crate::id::{
-    AssignmentId, DependencyId, EventId, InventoryObservationId, MembershipId, MilestoneId,
-    OccurrenceId, OrganizationId, PersonId, PlaceId, ProjectId, ReservationId,
-    ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId, Revision, ScheduleId,
-    TenantId, WorkOrderId,
+    AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
+    InventoryObservationId, MembershipId, MilestoneId, OccurrenceId, OrganizationId, PersonId,
+    PlaceId, ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId,
+    ResourceOfferId, Revision, ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 use crate::tenant::TenantConfiguration;
 use serde::{Deserialize, Serialize};
@@ -244,6 +245,79 @@ pub enum Command {
         /// Who counted (subject-checked, as `PostNeed`).
         person: PersonId,
     },
+    DefineForm {
+        tenant: TenantId,
+        form: FormDefinitionId,
+        name: String,
+        /// The form's fields as of this definition. Tenant
+        /// content (autopsy R3's camp-paper questions live
+        /// here, as data) — the kernel validates their shape,
+        /// never their meaning.
+        fields: Vec<FormFieldDefinition>,
+        /// `None` creates the form (it must not exist) at
+        /// definition revision 1; `Some(r)` redefines it (its
+        /// entity revision must equal `r`) and mints definition
+        /// revision `current + 1`. A definition revision pins
+        /// the schema submissions answer; redefining never
+        /// rewrites a pinned revision.
+        expected_revision: Option<Revision>,
+    },
+    SubmitForm {
+        tenant: TenantId,
+        submission: SubmissionId,
+        form: FormDefinitionId,
+        /// Structured answers, one typed value per declared
+        /// field, validated against the form's current
+        /// definition revision in the kernel (the revision the
+        /// submission then pins). No free-text blob stands in
+        /// for fields.
+        answers: Vec<crate::forms::Answer>,
+        /// Who submits (subject-checked: a self-only capability
+        /// submits only its holder's answers).
+        person: PersonId,
+    },
+    ReviewSubmission {
+        tenant: TenantId,
+        submission: SubmissionId,
+        decision: ReviewDecision,
+        /// Required and non-empty for a decline — a decline
+        /// without a reason is not evidence (Phase 2's
+        /// discipline). Optional note on acceptance.
+        reason: Option<String>,
+        expected_revision: Revision,
+    },
+    AttachFile {
+        tenant: TenantId,
+        file: FileReferenceId,
+        /// Who owns the file (subject-checked: a self-only
+        /// capability attaches only its holder's files). The
+        /// owner always has access; everyone else needs an
+        /// explicit grant.
+        owner: PersonId,
+        /// sha256 (hex) of the stored content. The core stores
+        /// the reference, never the bytes — and never a URL.
+        content_digest: String,
+        media_type: String,
+        size_bytes: u64,
+        /// What the file is bound to: a submission it was
+        /// attached for, or a person it belongs to.
+        attached_to: FileAttachment,
+    },
+    GrantFileAccess {
+        tenant: TenantId,
+        grant: FileGrantId,
+        file: FileReferenceId,
+        /// Who receives access. The grant's subject check runs
+        /// against the file's owner in the kernel: the owner,
+        /// or an any-subject holder of the grant capability,
+        /// may grant.
+        grantee: PersonId,
+    },
+    RevokeFileAccess {
+        tenant: TenantId,
+        grant: FileGrantId,
+        expected_revision: Revision,
+    },
 }
 
 /// The capability a command requires: `(action, object_type)`.
@@ -288,6 +362,12 @@ pub const KNOWN_ACTIONS: &[(&str, &str)] = &[
     ("commitment.fulfil", "ResourceCommitment"),
     ("commitment.cancel", "ResourceCommitment"),
     ("observation.record", "InventoryObservation"),
+    ("form.define", "FormDefinition"),
+    ("submission.submit", "Submission"),
+    ("submission.review", "Submission"),
+    ("file.attach", "FileReference"),
+    ("file.grant", "FileReference"),
+    ("file.revoke", "FileReference"),
 ];
 
 pub fn object_type_for_action(action: &str) -> Option<&'static str> {
@@ -328,7 +408,13 @@ impl Command {
             | Command::AcceptOffer { tenant, .. }
             | Command::FulfilCommitment { tenant, .. }
             | Command::CancelCommitment { tenant, .. }
-            | Command::RecordObservation { tenant, .. } => tenant,
+            | Command::RecordObservation { tenant, .. }
+            | Command::DefineForm { tenant, .. }
+            | Command::SubmitForm { tenant, .. }
+            | Command::ReviewSubmission { tenant, .. }
+            | Command::AttachFile { tenant, .. }
+            | Command::GrantFileAccess { tenant, .. }
+            | Command::RevokeFileAccess { tenant, .. } => tenant,
         }
     }
 
@@ -364,6 +450,12 @@ impl Command {
             Command::FulfilCommitment { .. } => ("commitment.fulfil", "ResourceCommitment"),
             Command::CancelCommitment { .. } => ("commitment.cancel", "ResourceCommitment"),
             Command::RecordObservation { .. } => ("observation.record", "InventoryObservation"),
+            Command::DefineForm { .. } => ("form.define", "FormDefinition"),
+            Command::SubmitForm { .. } => ("submission.submit", "Submission"),
+            Command::ReviewSubmission { .. } => ("submission.review", "Submission"),
+            Command::AttachFile { .. } => ("file.attach", "FileReference"),
+            Command::GrantFileAccess { .. } => ("file.grant", "FileReference"),
+            Command::RevokeFileAccess { .. } => ("file.revoke", "FileReference"),
         };
         RequiredCapability {
             action,
@@ -722,6 +814,134 @@ impl Command {
                 non_empty("person id", person.as_str())?;
                 // quantity is deliberately unchecked: zero is a
                 // meaningful count ("the shed is empty").
+            }
+            Command::DefineForm {
+                tenant,
+                form,
+                name,
+                fields,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("form id", form.as_str())?;
+                non_empty("form name", name)?;
+                if fields.is_empty() {
+                    return Err("a form must declare at least one field".to_string());
+                }
+                let mut keys: Vec<&str> = Vec::new();
+                for field in fields {
+                    non_empty("field key", &field.key)?;
+                    if keys.contains(&field.key.as_str()) {
+                        return Err(format!("field key {} declared twice", field.key));
+                    }
+                    keys.push(field.key.as_str());
+                    match field.kind {
+                        crate::forms::FieldKind::Choice => {
+                            if field.choices.is_empty() {
+                                return Err(format!(
+                                    "choice field {} must offer at least one choice",
+                                    field.key
+                                ));
+                            }
+                            for choice in &field.choices {
+                                non_empty("choice value", choice)?;
+                            }
+                        }
+                        _ => {
+                            if !field.choices.is_empty() {
+                                return Err(format!(
+                                    "field {} is not a choice field but offers choices",
+                                    field.key
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Command::SubmitForm {
+                tenant,
+                submission,
+                form,
+                answers,
+                person,
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("submission id", submission.as_str())?;
+                non_empty("form id", form.as_str())?;
+                non_empty("person id", person.as_str())?;
+                for answer in answers {
+                    non_empty("answer field key", &answer.field)?;
+                    if let crate::forms::AnswerValue::File(f) = &answer.value {
+                        non_empty("answer file id", f.as_str())?;
+                    }
+                }
+                // Whether the answers fit the form is a check
+                // against the pinned definition revision — state
+                // the schema stage does not load; the kernel arm
+                // runs it and denies SchemaInvalid there.
+            }
+            Command::ReviewSubmission {
+                tenant,
+                submission,
+                decision,
+                reason,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("submission id", submission.as_str())?;
+                match (decision, reason) {
+                    (ReviewDecision::Decline, None) => {
+                        return Err("a decline requires a reason".to_string());
+                    }
+                    (_, Some(r)) => non_empty("review reason", r)?,
+                    _ => {}
+                }
+            }
+            Command::AttachFile {
+                tenant,
+                file,
+                owner,
+                content_digest,
+                media_type,
+                attached_to,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("file id", file.as_str())?;
+                non_empty("owner id", owner.as_str())?;
+                // The digest is the reference's evidence about
+                // content the core never holds: it must at
+                // least be shaped like the sha256 it claims to
+                // be.
+                if content_digest.len() != 64
+                    || !content_digest.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    return Err("content_digest must be 64 hex characters (sha256)".to_string());
+                }
+                non_empty("media type", media_type)?;
+                match attached_to {
+                    FileAttachment::Submission(s) => {
+                        non_empty("attached submission id", s.as_str())?
+                    }
+                    FileAttachment::Person(p) => non_empty("attached person id", p.as_str())?,
+                }
+            }
+            Command::GrantFileAccess {
+                tenant,
+                grant,
+                file,
+                grantee,
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("grant id", grant.as_str())?;
+                non_empty("file id", file.as_str())?;
+                non_empty("grantee id", grantee.as_str())?;
+            }
+            Command::RevokeFileAccess {
+                tenant, grant, ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("grant id", grant.as_str())?;
             }
         }
         Ok(())
