@@ -65,6 +65,29 @@ impl TenantConfiguration {
     }
 }
 
+/// A tenant's lifecycle state (follow-up 5: tenant retirement
+/// semantics, `docs/conversion-journal/followup-tenant-lifecycle.md`).
+///
+/// `Active` is the state a tenant is created in and the state
+/// every pre-lifecycle record deserialises to (the `#[serde(default)]`
+/// on `Tenant::status`): an append log written before this field
+/// existed holds active tenants, which is what they were.
+/// `Archived` is the retirement state — the tenant is frozen:
+/// the kernel denies every mutation against it with
+/// `DenyReason::TenantArchived`, while reads and receipt exports
+/// continue to be served from the preserved state. Archival is
+/// a state transition executed and receipted through the one
+/// pipeline (`Command::ArchiveTenant` / `Command::UnarchiveTenant`),
+/// never a store-level edit. There is no deletion state and no
+/// deletion path: the negative result and its reasoning are
+/// recorded in the follow-up 5 journal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TenantStatus {
+    #[default]
+    Active,
+    Archived,
+}
+
 /// A tenant. The kernel never holds a tenant value without its id;
 /// the id *is* the boundary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +95,11 @@ pub struct Tenant {
     pub id: TenantId,
     pub revision: Revision,
     pub configuration: TenantConfiguration,
+    /// Lifecycle state (follow-up 5). Defaulted on
+    /// deserialisation so pre-lifecycle store records load as
+    /// the active tenants they were.
+    #[serde(default)]
+    pub status: TenantStatus,
 }
 
 /// The boundary of a tenant, as a first-class value. An entity

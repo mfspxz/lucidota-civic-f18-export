@@ -32,6 +32,24 @@ pub enum Command {
         configuration: Box<TenantConfiguration>,
         founder: PersonId,
     },
+    /// Follow-up 5: retire the tenant — freeze it. The
+    /// transition is revision-checked like every other state
+    /// transition (ST-06) and receipted (`TenantArchived`);
+    /// the receipt seals the tenant's chain position. There
+    /// is deliberately no `DeleteTenant`: the follow-up 5
+    /// journal records the negative result and its reasoning.
+    ArchiveTenant {
+        tenant: TenantId,
+        expected_revision: Revision,
+    },
+    /// Follow-up 5: return an archived tenant to active
+    /// service. The one command the archival gate lets
+    /// through, judged by the full pipeline like any other;
+    /// against an active tenant it is a typed state denial.
+    UnarchiveTenant {
+        tenant: TenantId,
+        expected_revision: Revision,
+    },
     CreatePerson {
         tenant: TenantId,
         person: PersonId,
@@ -552,6 +570,11 @@ pub struct RequiredCapability {
 /// drawn from it — enforced at tenant creation).
 pub const KNOWN_ACTIONS: &[(&str, &str)] = &[
     ("tenant.create", "Tenant"),
+    // Follow-up 5: tenant lifecycle administration — archive
+    // and unarchive share one action, as two directions of one
+    // transition under one authority. There is no
+    // "tenant.delete" row, by design (follow-up 5 journal).
+    ("tenant.archive", "Tenant"),
     ("person.create", "Person"),
     ("organization.create", "Organization"),
     ("membership.grant", "Membership"),
@@ -636,6 +659,8 @@ impl Command {
     pub fn tenant(&self) -> &TenantId {
         match self {
             Command::CreateTenant { tenant, .. }
+            | Command::ArchiveTenant { tenant, .. }
+            | Command::UnarchiveTenant { tenant, .. }
             | Command::CreatePerson { tenant, .. }
             | Command::CreateOrganization { tenant, .. }
             | Command::GrantMembership { tenant, .. }
@@ -691,6 +716,8 @@ impl Command {
     pub fn required_capability(&self) -> RequiredCapability {
         let (action, object_type) = match self {
             Command::CreateTenant { .. } => ("tenant.create", "Tenant"),
+            Command::ArchiveTenant { .. } => ("tenant.archive", "Tenant"),
+            Command::UnarchiveTenant { .. } => ("tenant.archive", "Tenant"),
             Command::CreatePerson { .. } => ("person.create", "Person"),
             Command::CreateOrganization { .. } => ("organization.create", "Organization"),
             Command::GrantMembership { .. } => ("membership.grant", "Membership"),
@@ -795,6 +822,9 @@ impl Command {
                         configuration.admin_role
                     ));
                 }
+            }
+            Command::ArchiveTenant { tenant, .. } | Command::UnarchiveTenant { tenant, .. } => {
+                non_empty("tenant id", tenant.as_str())?;
             }
             Command::CreatePerson {
                 tenant,

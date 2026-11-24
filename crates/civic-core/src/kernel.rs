@@ -42,9 +42,9 @@ use crate::id::{
 use crate::identity::AuthenticatedPrincipal;
 use crate::mesh::{
     command_entity, command_expected_revision, replicable_command, translate_expected_revision,
-    AppliedOpRecord, ConflictRecord, ConflictState, ConflictWinner, ImportOutcome, MeshError,
-    NodeIdentity, OpEnvelope, OpRecord, PeerDeclaration, RecordedVerdict, RejectionReason,
-    SignedOp,
+    AppliedOpRecord, ConflictId, ConflictRecord, ConflictState, ConflictWinner, EffectiveVerdict,
+    ImportOutcome, MeshError, NodeIdentity, OpEnvelope, OpRecord, PeerDeclaration, ReVerdict,
+    ReVerdictError, ReVerdictRecord, RecordedVerdict, RejectionReason, SignedOp,
 };
 use crate::messaging::{
     delivery_decision, Message, NotificationPreference, OutboxEntry, OutboxState,
@@ -798,6 +798,154 @@ impl<S: Repository> Kernel<S> {
         })
     }
 
+    /// The cross-tenant addressing question (follow-up 6,
+    /// §28's named exception): what may this tenant know of a
+    /// peer tenant for the purpose of addressing it?
+    ///
+    /// The answer is exactly what a matched pair of
+    /// relationship declarations discloses — the peer's display
+    /// name, and the contact person the peer named in its own
+    /// declaration when both sides declared the `directory`
+    /// scope — and nothing else. The pair's status is derived
+    /// from both sides' live declarations at the moment of the
+    /// question, so a revocation that has committed has already
+    /// closed this surface; there is no cached grant to revoke
+    /// twice.
+    ///
+    /// Authority and disclosure discipline, in order:
+    ///
+    /// 1. The principal must hold this tenant's read-shaped
+    ///    `relationship.address` capability (the Phase 6
+    ///    read-question pattern; a ReadOnly capability
+    ///    authorises this read). This is checked *before* any
+    ///    relationship state is read — a deliberate deviation
+    ///    from the load-first shape of the entity questions,
+    ///    because here the "entity" is another tenant's
+    ///    posture, and a capability-less principal is owed no
+    ///    answer about it at all, not even a denial shaped by
+    ///    its truth.
+    /// 2. An unestablished pair — one-sided, revoked, or the
+    ///    peer tenant not existing at all — denies with the
+    ///    same `NotFound` naming only the caller-supplied peer
+    ///    id. "No relationship" and "no such tenant" are one
+    ///    answer: the question is not a tenant-existence
+    ///    oracle, and a one-sided declaration (the peer
+    ///    declared; you did not — or the reverse) discloses
+    ///    exactly as much as no declaration, which is nothing.
+    /// 3. A relationship confers no capability: holding this
+    ///    answer grants the principal nothing in the peer
+    ///    tenant, whose commands still require a principal of
+    ///    that tenant passing that tenant's own pipeline.
+    pub fn peer_address(
+        &self,
+        tenant: &TenantId,
+        peer: &TenantId,
+        principal: Option<&AuthenticatedPrincipal>,
+        now: i64,
+    ) -> ReadOutcome<crate::relationships::PeerAddress> {
+        let principal = match self.read_context(tenant, principal) {
+            Ok(p) => p,
+            Err(e) => return e.into_outcome(),
+        };
+        let effective = match self.effective_capabilities(tenant, &principal.person_id) {
+            Ok(c) => c,
+            Err(e) => {
+                return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        };
+        let permitted = effective.iter().any(|c| {
+            c.action == "relationship.address"
+                && c.object_type == "TenantRelationship"
+                && c.tenant_scope == *tenant
+                && c.expiry.is_none_or(|e| now < e)
+                && match &c.object_scope {
+                    ObjectScope::Any => true,
+                    ObjectScope::Specific(id) => id == peer.as_str(),
+                }
+                && match &c.subject_scope {
+                    SubjectScope::Any => true,
+                    // SelfOnly reaches only the principal's own
+                    // acts; this question is about a tenant pair,
+                    // not about the principal, so it permits
+                    // nothing here (the Phase 5/6 shape).
+                    SubjectScope::SelfOnly => false,
+                    SubjectScope::SpecificPerson(p) => principal.person_id == *p,
+                }
+        });
+        if !permitted {
+            return ReadOutcome::Denied(DenyReason::MissingCapability {
+                action: "relationship.address".to_string(),
+            });
+        }
+        let own_decls = match self.store.relationships_in_tenant(tenant) {
+            Ok(d) => d,
+            Err(e) => {
+                return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        };
+        let peer_decls = match self.store.relationships_in_tenant(peer) {
+            Ok(d) => d,
+            Err(e) => {
+                return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        };
+        let own = crate::relationships::live_declaration(&own_decls, peer);
+        let theirs = crate::relationships::live_declaration(&peer_decls, tenant);
+        let view = crate::relationships::derive_view(own, theirs);
+        if view.status != crate::relationships::RelationshipStatus::Established
+            || !view.scope.addressing
+        {
+            return ReadOutcome::Denied(DenyReason::NotFound {
+                entity: format!("peer tenant {peer}"),
+            });
+        }
+        // Established implies the peer tenant exists (its
+        // declaration stands in the store under its boundary).
+        // A peer record that cannot be read is an Unknown, not
+        // a disclosure.
+        let peer_tenant = match self.store.get_tenant(peer) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                return ReadOutcome::Denied(DenyReason::NotFound {
+                    entity: format!("peer tenant {peer}"),
+                })
+            }
+            Err(e) => {
+                return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        };
+        let mut contact = None;
+        if view.scope.directory {
+            if let Some(person_id) = theirs.and_then(|d| d.contact.clone()) {
+                match self.store.get_person(peer, &person_id) {
+                    Ok(Some(person)) => {
+                        contact = Some(crate::relationships::PeerContact {
+                            person: person_id,
+                            display_name: person.display_name,
+                        });
+                    }
+                    // The peer named a contact that no longer
+                    // resolves in the peer's own records: the
+                    // directory disclosure is empty, not an
+                    // error — the declarer's record is the
+                    // authority on what it offers, and it can
+                    // offer only what still stands.
+                    Ok(None) => {}
+                    Err(e) => {
+                        return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                            "{e:?}"
+                        )))
+                    }
+                }
+            }
+        }
+        ReadOutcome::Granted(crate::relationships::PeerAddress {
+            peer: peer.clone(),
+            display_name: peer_tenant.configuration.display_name,
+            contact,
+        })
+    }
+
     /// The replication-posture question (Phase 9, §12): what
     /// is this entity's sync state?
     ///
@@ -908,6 +1056,23 @@ impl<S: Repository> Kernel<S> {
                 return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
             }
         };
+        // Stage 1.5 — tenant lifecycle (follow-up 5). An
+        // archived tenant is frozen: every command against it
+        // is denied here, with the tenant-resolution facts,
+        // before authentication — except `UnarchiveTenant`,
+        // the one transition out of the state, which proceeds
+        // through the full pipeline and is judged there. The
+        // denial is unreceipted by design (the DenyReason's
+        // doc carries the reasoning): the archive receipt
+        // seals the tenant's chain position, and a receipted
+        // denial would move the head the seal fixes. Reads
+        // never pass through this pipeline and are unaffected:
+        // an archived tenant still serves reads and exports.
+        if tenant.status == crate::tenant::TenantStatus::Archived
+            && !matches!(req.command, Command::UnarchiveTenant { .. })
+        {
+            return ExecutionOutcome::Denied(DenyReason::TenantArchived);
+        }
         // Stage 2 — authentication (§5).
         let principal = match &req.principal {
             None => {
@@ -1177,6 +1342,11 @@ impl<S: Repository> Kernel<S> {
             id: tenant_id.clone(),
             revision: Revision::initial(),
             configuration: (*configuration).clone(),
+            // Follow-up 5's field: a tenant is created Active,
+            // per TenantStatus's own doc. (Completion of the
+            // sibling lane's struct change so the tree builds;
+            // the lifecycle arms are that lane's.)
+            status: crate::tenant::TenantStatus::Active,
         };
         if let Err(e) = self.store.commit_tenant(None, tenant) {
             return self.map_store_error(e, "tenant");
@@ -4291,6 +4461,254 @@ impl<S: Repository> Kernel<S> {
                     ),
                 )
             }
+            Command::DeclareRelationship {
+                relationship,
+                peer,
+                scope,
+                contact,
+                ..
+            } => {
+                if let Ok(Some(_)) = self.store.get_relationship(tenant_id, relationship) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("relationship {relationship}"),
+                        },
+                        now,
+                    );
+                }
+                // The named contact must be one of *this*
+                // tenant's own persons: a declaration may only
+                // offer what the declarer holds. A contact id
+                // that lives under another tenant is a boundary
+                // violation, exactly as for any other entity
+                // reference (§3) — a declaration is not a way to
+                // point at the peer's people.
+                if let Some(contact) = contact {
+                    let _c: crate::identity::Person = load!(
+                        self.store.get_person(tenant_id, contact),
+                        self.store.locate_person(contact),
+                        format!("person {contact}")
+                    );
+                }
+                // One live declaration per pair. A second live
+                // declaration toward the same peer would make
+                // the pair's offered scope ambiguous; changing
+                // scope is revoke + declare, two receipted acts.
+                match self.store.relationships_in_tenant(tenant_id) {
+                    Ok(decls) => {
+                        if decls.iter().any(|d| {
+                            d.peer == *peer
+                                && d.state == crate::relationships::DeclarationState::Declared
+                        }) {
+                            return self.deny_receipted(
+                                tenant_id,
+                                Some(principal),
+                                cmd,
+                                DenyReason::AlreadyExists {
+                                    entity: format!("relationship with tenant {peer}"),
+                                },
+                                now,
+                            );
+                        }
+                    }
+                    Err(e) => return self.unknown_store(e),
+                }
+                let entity = crate::relationships::RelationshipDeclaration {
+                    id: relationship.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    peer: peer.clone(),
+                    scope: *scope,
+                    contact: contact.clone(),
+                    state: crate::relationships::DeclarationState::Declared,
+                    declared_by: principal.person_id.clone(),
+                };
+                if let Err(e) = self.store.commit_relationship(None, entity) {
+                    return self.map_store_error(e, "relationship");
+                }
+                self.executed(
+                    ReceiptEvent::RelationshipDeclared,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    relationship.as_str(),
+                    1,
+                    now,
+                    &format!(
+                        "peer={peer} addressing={} directory={}",
+                        scope.addressing, scope.directory
+                    ),
+                )
+            }
+            Command::RevokeRelationship {
+                relationship,
+                expected_revision,
+                ..
+            } => {
+                let mut d: crate::relationships::RelationshipDeclaration = load!(
+                    self.store.get_relationship(tenant_id, relationship),
+                    self.store.locate_relationship(relationship),
+                    format!("relationship {relationship}")
+                );
+                if d.state != crate::relationships::DeclarationState::Declared {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("relationship {relationship}"),
+                            detail: "declaration is already revoked".to_string(),
+                        },
+                        now,
+                    );
+                }
+                if d.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("relationship {relationship}"),
+                        expected: expected_revision.0,
+                        actual: d.revision.0,
+                    });
+                }
+                let peer = d.peer.clone();
+                d.state = crate::relationships::DeclarationState::Revoked;
+                d.revision = d.revision.next();
+                let new_rev = d.revision.0;
+                if let Err(e) = self.store.commit_relationship(Some(*expected_revision), d) {
+                    return self.map_store_error(e, "relationship");
+                }
+                self.executed(
+                    ReceiptEvent::RelationshipRevoked,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    relationship.as_str(),
+                    new_rev,
+                    now,
+                    &format!("peer={peer}"),
+                )
+            }
+            // Follow-up 5: tenant lifecycle transitions. The
+            // tenant record itself is the state; both arms load
+            // it fresh, judge the transition against committed
+            // state, and commit against the expected revision.
+            // The stage-1.5 gate has already fixed the pre-state
+            // each arm can meet — ArchiveTenant reaches here
+            // only against an Active tenant (an archived one was
+            // denied at the gate), UnarchiveTenant against
+            // either — so the unarchive arm's state check is the
+            // live one and the archive arm's is defence in depth,
+            // kept so each arm is correct read on its own.
+            Command::ArchiveTenant {
+                expected_revision, ..
+            } => {
+                let mut t = match self.store.get_tenant(tenant_id) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => {
+                        return self.deny_receipted(
+                            tenant_id,
+                            Some(principal),
+                            cmd,
+                            DenyReason::NotFound {
+                                entity: format!("tenant {tenant_id}"),
+                            },
+                            now,
+                        )
+                    }
+                    Err(e) => return self.unknown_store(e),
+                };
+                if t.status == crate::tenant::TenantStatus::Archived {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("tenant {tenant_id}"),
+                            detail: "tenant is already archived".to_string(),
+                        },
+                        now,
+                    );
+                }
+                if t.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("tenant {tenant_id}"),
+                        expected: expected_revision.0,
+                        actual: t.revision.0,
+                    });
+                }
+                t.status = crate::tenant::TenantStatus::Archived;
+                t.revision = t.revision.next();
+                let new_rev = t.revision.0;
+                if let Err(e) = self.store.commit_tenant(Some(*expected_revision), t) {
+                    return self.map_store_error(e, "tenant");
+                }
+                self.executed(
+                    ReceiptEvent::TenantArchived,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    tenant_id.as_str(),
+                    new_rev,
+                    now,
+                    "status=archived",
+                )
+            }
+            Command::UnarchiveTenant {
+                expected_revision, ..
+            } => {
+                let mut t = match self.store.get_tenant(tenant_id) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => {
+                        return self.deny_receipted(
+                            tenant_id,
+                            Some(principal),
+                            cmd,
+                            DenyReason::NotFound {
+                                entity: format!("tenant {tenant_id}"),
+                            },
+                            now,
+                        )
+                    }
+                    Err(e) => return self.unknown_store(e),
+                };
+                if t.status == crate::tenant::TenantStatus::Active {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("tenant {tenant_id}"),
+                            detail: "tenant is not archived".to_string(),
+                        },
+                        now,
+                    );
+                }
+                if t.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("tenant {tenant_id}"),
+                        expected: expected_revision.0,
+                        actual: t.revision.0,
+                    });
+                }
+                t.status = crate::tenant::TenantStatus::Active;
+                t.revision = t.revision.next();
+                let new_rev = t.revision.0;
+                if let Err(e) = self.store.commit_tenant(Some(*expected_revision), t) {
+                    return self.map_store_error(e, "tenant");
+                }
+                self.executed(
+                    ReceiptEvent::TenantUnarchived,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    tenant_id.as_str(),
+                    new_rev,
+                    now,
+                    "status=active",
+                )
+            }
             Command::CreateTenant { .. } => {
                 unreachable!("CreateTenant handled by its own path")
             }
@@ -4752,6 +5170,182 @@ impl<S: Repository> Kernel<S> {
         })
     }
 
+    /// Record a re-verdict: the post-merge disposition of
+    /// one executed command, on the basis of one resolved
+    /// conflict (the re-verdict model — see `mesh.rs`).
+    ///
+    /// Validation is the model's honesty rule: a re-verdict
+    /// records a settlement that *happened*, so —
+    ///
+    /// - the basis conflict must exist in this tenant and be
+    ///   **Resolved** (an open conflict has no settled
+    ///   disposition to record);
+    /// - the subject must be a **party** to that conflict:
+    ///   its preserved remote operation, or a local operation
+    ///   in this node's op log whose command disputes the
+    ///   conflict's entity;
+    /// - a `CompensatedBy` disposition is only meaningful
+    ///   for a claim that executed *here* (the local party),
+    ///   and must name a compensating command that actually
+    ///   executed here: its op id must resolve in this
+    ///   node's op log, to the very command named.
+    ///
+    /// The record commits against the subject's current
+    /// re-verdict revision (a subject may be re-verdicted
+    /// again by a later settlement), and a
+    /// `ReVerdictRecorded` receipt is appended to the chain.
+    /// The applied-op registry is never written: the first
+    /// verdict stands as history, and this record is the
+    /// later word about it — appended, never an edit.
+    pub fn record_reverdict(
+        &mut self,
+        tenant: &TenantId,
+        conflict_id: &ConflictId,
+        subject_op_id: &str,
+        verdict: ReVerdict,
+        decided_by: PersonId,
+        now: i64,
+    ) -> Result<ReVerdictRecord, ReVerdictError> {
+        let store_err = |e: StoreError| ReVerdictError::StoreUnavailable(format!("{e:?}"));
+        let conflict = self
+            .store
+            .get_conflict(tenant, conflict_id)
+            .map_err(store_err)?
+            .ok_or(ReVerdictError::UnknownConflict)?;
+        if matches!(conflict.state, ConflictState::Open) {
+            return Err(ReVerdictError::ConflictStillOpen);
+        }
+        // Party check: the conflict's preserved remote op, or
+        // a local op disputing the conflict's entity.
+        let remote_op_id = format!("{}#{}", conflict.origin, conflict.origin_seq);
+        let subject_is_remote = subject_op_id == remote_op_id;
+        if !subject_is_remote {
+            let local = self.local_op(tenant, subject_op_id)?;
+            match local {
+                Some(op)
+                    if command_entity(&op.command)
+                        == Some((conflict.entity_kind, conflict.entity_id.clone())) => {}
+                _ => return Err(ReVerdictError::SubjectNotParty),
+            }
+        }
+        if matches!(verdict, ReVerdict::Superseded) && !subject_is_remote {
+            // Superseded is the remote party's disposition:
+            // the local version stands in its place. A local
+            // claim is never "superseded" — it stands, or it
+            // was compensated.
+            return Err(ReVerdictError::SubjectNotParty);
+        }
+        if let ReVerdict::CompensatedBy { command, by_op_id } = &verdict {
+            // Compensation undoes an execution at THIS node:
+            // the subject must be the local party, and the
+            // compensating command must be one this node
+            // actually executed, named verbatim.
+            if subject_is_remote {
+                return Err(ReVerdictError::SubjectNotParty);
+            }
+            match self.local_op(tenant, by_op_id)? {
+                None => return Err(ReVerdictError::UnknownCompensatingOp),
+                Some(op) if op.command != *command => {
+                    return Err(ReVerdictError::CompensatorMismatch);
+                }
+                Some(_) => {}
+            }
+        }
+        let existing = self.store.get_reverdict(subject_op_id).map_err(store_err)?;
+        let revision = match &existing {
+            Some(r) => r.revision.next(),
+            None => Revision::initial(),
+        };
+        let record = ReVerdictRecord {
+            id: ReVerdictRecord::derive_id(subject_op_id, conflict_id),
+            tenant: tenant.clone(),
+            revision,
+            subject_op_id: subject_op_id.to_string(),
+            conflict: conflict_id.clone(),
+            verdict: verdict.clone(),
+            decided_by: decided_by.clone(),
+            decided_at: now,
+        };
+        self.store
+            .commit_reverdict(existing.map(|r| r.revision), record.clone())
+            .map_err(store_err)?;
+        let disposition = match &verdict {
+            ReVerdict::Stands => "stands".to_string(),
+            ReVerdict::CompensatedBy { by_op_id, .. } => {
+                format!("compensated_by={by_op_id}")
+            }
+            ReVerdict::Superseded => "superseded".to_string(),
+        };
+        self.append_receipt(ReceiptDraft {
+            event: ReceiptEvent::ReVerdictRecorded,
+            tenant: tenant.clone(),
+            actor: decided_by,
+            action: "sync.reverdict".to_string(),
+            entity: subject_op_id.to_string(),
+            revision: revision.0,
+            timestamp: now,
+            detail: format!("conflict={conflict_id} subject={subject_op_id} {disposition}"),
+        })
+        .map_err(store_err)?;
+        Ok(record)
+    }
+
+    /// Look up one of this node's own recorded operations by
+    /// its op id (`{this node}#{receipt_seq}`). `None` — the
+    /// id is malformed, names another node, or names a chain
+    /// position this node never recorded an operation at.
+    fn local_op(&self, tenant: &TenantId, op_id: &str) -> Result<Option<OpRecord>, ReVerdictError> {
+        let store_err = |e: StoreError| ReVerdictError::StoreUnavailable(format!("{e:?}"));
+        let node = self.node.as_ref().ok_or(ReVerdictError::NoNodeIdentity)?;
+        let Some((origin, seq)) = op_id.rsplit_once('#') else {
+            return Ok(None);
+        };
+        if origin != node.node.as_str() {
+            return Ok(None);
+        }
+        let Ok(seq) = seq.parse::<u64>() else {
+            return Ok(None);
+        };
+        let ops = self
+            .store
+            .ops_after(tenant, seq.saturating_sub(1))
+            .map_err(store_err)?;
+        Ok(ops.into_iter().find(|o| o.receipt_seq == seq))
+    }
+
+    /// The current re-verdict for one subject operation, if
+    /// one has been recorded at this node.
+    pub fn reverdict_for(
+        &self,
+        subject_op_id: &str,
+    ) -> Result<Option<ReVerdictRecord>, StoreError> {
+        self.store.get_reverdict(subject_op_id)
+    }
+
+    /// The effective verdict on one operation: the latest
+    /// re-verdict where one exists, the applied-op registry's
+    /// first verdict where none does, `None` where this node
+    /// has never decided anything about the operation.
+    pub fn effective_verdict(&self, op_id: &str) -> Result<Option<EffectiveVerdict>, StoreError> {
+        if let Some(record) = self.store.get_reverdict(op_id)? {
+            return Ok(Some(match record.verdict {
+                ReVerdict::Stands => EffectiveVerdict::Stands,
+                ReVerdict::CompensatedBy { command, by_op_id } => {
+                    EffectiveVerdict::CompensatedBy { command, by_op_id }
+                }
+                ReVerdict::Superseded => EffectiveVerdict::Superseded,
+            }));
+        }
+        Ok(match self.store.get_applied(op_id)? {
+            Some(record) => Some(match record.verdict {
+                RecordedVerdict::Applied => EffectiveVerdict::Applied,
+                RecordedVerdict::RejectedRemote(reason) => EffectiveVerdict::RejectedRemote(reason),
+                RecordedVerdict::Conflicted(id) => EffectiveVerdict::Conflicted(id),
+            }),
+            None => None,
+        })
+    }
+
     /// Posture after a clean import: the entity now stands at
     /// the origin's validated revision. `PendingSync` advances
     /// along the table's edge to `Synced`; an entity with no
@@ -5041,6 +5635,11 @@ fn denial_is_state_divergence(reason: &DenyReason) -> bool {
             | DenyReason::QuantityExhausted { .. }
             | DenyReason::InvalidState { .. }
             | DenyReason::AlreadyExists { .. }
+            // Follow-up 5: archival is lifecycle state — the
+            // op was legitimate at its origin; this node's
+            // tenant has since been frozen. Preserve, don't
+            // reject: unarchiving makes the op executable.
+            | DenyReason::TenantArchived
     )
 }
 
@@ -5109,6 +5708,8 @@ fn materialise_role(tenant: &TenantId, def: &RoleDefinition) -> crate::capabilit
 fn command_object_id(cmd: &Command) -> String {
     match cmd {
         Command::CreateTenant { tenant, .. } => tenant.to_string(),
+        Command::ArchiveTenant { tenant, .. } => tenant.to_string(),
+        Command::UnarchiveTenant { tenant, .. } => tenant.to_string(),
         Command::CreatePerson { person, .. } => person.to_string(),
         Command::CreateOrganization { organization, .. } => organization.to_string(),
         Command::GrantMembership { membership, .. } => membership.to_string(),
@@ -5155,6 +5756,8 @@ fn command_object_id(cmd: &Command) -> String {
         Command::QueueForSync { entity_id, .. } => entity_id.clone(),
         Command::WithdrawFromSync { entity_id, .. } => entity_id.clone(),
         Command::ResolveConflict { conflict, .. } => conflict.to_string(),
+        Command::DeclareRelationship { relationship, .. } => relationship.to_string(),
+        Command::RevokeRelationship { relationship, .. } => relationship.to_string(),
     }
 }
 

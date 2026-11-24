@@ -16,6 +16,20 @@ pub enum DenyReason {
     MissingTenant,
     /// The named tenant does not exist (§3: unknown => DENY).
     UnknownTenant,
+    /// The tenant is archived (follow-up 5): retired and
+    /// frozen. Every mutation against an archived tenant is
+    /// denied with this reason — the one exception is
+    /// `UnarchiveTenant`, the transition out of the state.
+    /// Unlike denials against an active tenant, this one is
+    /// returned *unreceipted*: the archive receipt seals the
+    /// tenant's position in the chain, and appending a denial
+    /// receipt would move the very head the seal fixes (the
+    /// tenant-scale form of HR-2a — an auditor holding the
+    /// head named by the archive receipt must be able to
+    /// verify the tenant's export at any later time). Reads
+    /// and exports are unaffected: archival freezes mutation,
+    /// not evidence.
+    TenantArchived,
     /// Tenant context and command disagree (§3: ambiguous => DENY).
     AmbiguousTenant,
     /// No authenticated principal. Every mutation requires one (§5).

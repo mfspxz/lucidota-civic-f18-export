@@ -176,6 +176,43 @@ pub enum ReceiptEvent {
     /// itself is retained, resolved — resolution is a state
     /// of the record, not its deletion.
     ConflictResolved,
+    /// Post-Phase 12 (re-verdict model): a re-verdict was
+    /// recorded — the post-merge disposition of one executed
+    /// command (stands / compensated-by / superseded) on the
+    /// basis of a resolved conflict. The detail records the
+    /// conflict id, the subject op id, and the disposition.
+    /// The registry's original verdict is untouched; this
+    /// receipt is appended, never an edit to history.
+    ReVerdictRecorded,
+    /// Follow-up 6: a tenant declared a cross-tenant
+    /// relationship toward a peer (§28's named exception). The
+    /// receipt stands on the *declaring* tenant's chain — the
+    /// peer's chain records nothing until the peer's own
+    /// declaration stands there. The detail records the peer
+    /// and the offered scope. A declaration alone establishes
+    /// nothing.
+    RelationshipDeclared,
+    /// Follow-up 6: a tenant revoked its own relationship
+    /// declaration. Unilateral and immediate: the pair's status
+    /// is derived from live declarations at every read, so the
+    /// relationship surface closes with this receipt. The
+    /// detail records the peer.
+    RelationshipRevoked,
+    /// Follow-up 5: the tenant was archived — retired and
+    /// frozen by an authorized lifecycle command. This receipt
+    /// seals the tenant's position in the chain: post-archival
+    /// mutation denials are unreceipted by design, so the head
+    /// this receipt names is the head an auditor can hold and
+    /// verify the tenant's export against at any later time
+    /// (until an unarchival appends again).
+    TenantArchived,
+    /// Follow-up 5: an archived tenant was returned to active
+    /// service by an authorized lifecycle command. The chain
+    /// resumes from the archive seal; the archived interval is
+    /// the span between this receipt and the preceding
+    /// `TenantArchived`, and nothing in that interval is
+    /// missing — the seal is the record of it.
+    TenantUnarchived,
     /// An authorized-context command was denied. Carries the reason
     /// in the receipt's `detail`.
     AuthorizationDenied,

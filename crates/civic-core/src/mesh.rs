@@ -37,6 +37,38 @@
 //! signature primitive (ref-keystore, ref-verified-context,
 //! the proof-ledger's WSIG). Hand-rolled crypto is forbidden;
 //! this module is the thin typed wrapper, nothing more.
+//!
+//! **The re-verdict model** (post-Phase 12 follow-up; the
+//! Phase 10 journal's named gap, Phase 12's open item 2).
+//! The applied-op registry records the *first* verdict on a
+//! remote operation and never revises it — that record is
+//! history, and `record_applied` refuses a second entry. But
+//! a first verdict is not the last word about an operation:
+//! a `Conflicted` verdict is a question, and
+//! `ResolveConflict` answers it — after which the registry
+//! still says `Conflicted` about an operation that has since
+//! landed or been superseded, and a local claim displaced by
+//! a resolution has no verdict record anywhere (its
+//! compensation is an ordinary command on the chain, but
+//! nothing names it *as* the compensation). A **re-verdict**
+//! ([`ReVerdictRecord`]) closes that gap without rewriting
+//! anything: an append-only, revisioned record stating the
+//! post-merge disposition of one executed command —
+//! [`ReVerdict::Stands`], [`ReVerdict::CompensatedBy`] (the
+//! compensating command named verbatim, with its op id), or
+//! [`ReVerdict::Superseded`] (§12's name for the remote op
+//! that lost to the local version). The *effective* verdict
+//! on an operation ([`EffectiveVerdict`]) is a fold: the
+//! latest re-verdict where one exists, the registry verdict
+//! where none does. Re-verdicts are recorded only against a
+//! *resolved* conflict, only for a party to it, and a
+//! `CompensatedBy` must name a compensating command that
+//! actually executed at this node — the model records
+//! settlements, it does not invent them. Like conflict
+//! resolution, a re-verdict is a node-local act: it is
+//! receipted on this node's chain and does not replicate;
+//! each node records the dispositions of the claims as
+//! settled at that node.
 
 use crate::command::Command;
 use crate::id::{PersonId, Revision, TenantId};
@@ -454,6 +486,152 @@ impl ConflictRecord {
     }
 }
 
+/// A re-verdict record's id: sha256 over the canonical JSON
+/// of (subject op id, basis conflict id) — derived, never
+/// invented, and stable across the record's revisions (the
+/// ConflictId discipline: a record's identity is a pure
+/// function of what it is about).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ReVerdictId(pub String);
+
+impl ReVerdictId {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ReVerdictId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The post-merge disposition of one executed command — the
+/// re-verdict model's whole vocabulary. Every conflicted
+/// command earns exactly one of these per settlement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReVerdict {
+    /// The command's effect is part of this node's merged
+    /// state: the claim stands.
+    Stands,
+    /// The command's effect was deliberately undone by the
+    /// named compensating command — an ordinary command,
+    /// executed at this node, identified by its op id and
+    /// carried verbatim. Compensation is a fact about two
+    /// executions, so the record names both.
+    CompensatedBy {
+        command: Command,
+        /// The compensating command's op identity at this
+        /// node (`{node}#{receipt_seq}` in this node's op
+        /// log).
+        by_op_id: String,
+    },
+    /// §12's `Superseded`: the remote operation lost to the
+    /// local version at resolution. It never executed here,
+    /// so there is nothing to compensate — its disposition
+    /// is that the local version stands in its place.
+    Superseded,
+}
+
+/// One re-verdict: the post-merge disposition of one
+/// executed command, recorded against the resolved conflict
+/// that settled it. Append-only and revisioned like every
+/// mesh record: a later settlement may re-verdict the same
+/// command (the record commits a new revision), the
+/// original registry verdict is never touched, and the
+/// append log preserves every revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReVerdictRecord {
+    pub id: ReVerdictId,
+    pub tenant: TenantId,
+    pub revision: Revision,
+    /// The executed command's op identity (`{origin}#{seq}`)
+    /// — a remote operation's envelope id, or a local
+    /// operation's id in this node's own op log.
+    pub subject_op_id: String,
+    /// The resolved conflict this settlement is based on.
+    pub conflict: ConflictId,
+    pub verdict: ReVerdict,
+    /// Who recorded the re-verdict (the resolver).
+    pub decided_by: PersonId,
+    pub decided_at: i64,
+}
+
+impl ReVerdictRecord {
+    /// Derive the record's id from its subject and its basis
+    /// conflict — the same (subject, conflict) pair
+    /// re-verdicted twice is the same record, revised.
+    pub fn derive_id(subject_op_id: &str, conflict: &ConflictId) -> ReVerdictId {
+        let body = serde_json::json!({
+            "subject": subject_op_id,
+            "conflict": conflict,
+        });
+        let canonical = serde_json::to_string(&body).expect("re-verdict id body serialises");
+        ReVerdictId(hex::encode(Sha256::digest(canonical.as_bytes())))
+    }
+}
+
+/// The effective verdict on one operation: what a reader
+/// should believe about it *now*. The registry's first
+/// verdict stands as history; a re-verdict, where one
+/// exists, is the later word about the same operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffectiveVerdict {
+    /// Registry verdict, unrevised: the operation applied.
+    Applied,
+    /// Registry verdict, unrevised: the operation was
+    /// rejected at import (reason is the registry's recorded
+    /// debug form, as in [`RecordedVerdict::RejectedRemote`]).
+    RejectedRemote(String),
+    /// Registry verdict, unrevised: the operation is under
+    /// an open (or resolved-but-not-yet-re-verdicted)
+    /// conflict.
+    Conflicted(ConflictId),
+    /// Re-verdicted: the claim stands in the merged state.
+    Stands,
+    /// Re-verdicted: the claim was undone by the named
+    /// compensating command.
+    CompensatedBy { command: Command, by_op_id: String },
+    /// Re-verdicted: the remote operation was superseded by
+    /// the local version at resolution.
+    Superseded,
+}
+
+/// Why a re-verdict could not be recorded. Every variant is
+/// a validation failure *before* any write: the model
+/// records settlements that happened, so a re-verdict
+/// naming a settlement that did not happen is refused, not
+/// stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReVerdictError {
+    /// No conflict with this id exists in the tenant.
+    UnknownConflict,
+    /// The basis conflict is still open: a re-verdict states
+    /// a settled disposition, and an open conflict has none.
+    ConflictStillOpen,
+    /// The subject operation is not a party to the basis
+    /// conflict — neither its preserved remote operation nor
+    /// a local operation disputing the conflict's entity.
+    SubjectNotParty,
+    /// A `CompensatedBy` names a compensating operation that
+    /// is not in this node's op log (or names one from
+    /// another node): compensation is a local execution, and
+    /// an execution this node never performed cannot
+    /// compensate anything here.
+    UnknownCompensatingOp,
+    /// The compensating op id resolves, but the command it
+    /// executed is not the command the re-verdict names.
+    CompensatorMismatch,
+    /// This kernel has no node identity, so it holds no op
+    /// log to validate local parties or compensations
+    /// against.
+    NoNodeIdentity,
+    StoreUnavailable(String),
+}
+
 /// Mesh-level failures of the export/bind surface (import has
 /// its own outcome type — a bad op is data, not an error).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -494,6 +672,15 @@ pub fn replicable_command(cmd: &Command) -> bool {
             // mistake for a relationship.
             | Command::DeclareRelationship { .. }
             | Command::RevokeRelationship { .. }
+            // Tenant lifecycle administration (follow-up 5) is
+            // a local deployment act for the same reason
+            // provisioning is: peers retire their own copy of a
+            // tenant by their own decision, and a remote op
+            // arriving against a locally archived tenant is
+            // preserved as a conflict (the kernel classifies
+            // `TenantArchived` as state divergence), not lost.
+            | Command::ArchiveTenant { .. }
+            | Command::UnarchiveTenant { .. }
     )
 }
 
@@ -509,6 +696,11 @@ pub fn command_entity(cmd: &Command) -> Option<(SyncEntityKind, String)> {
     use SyncEntityKind as K;
     let pair = match cmd {
         Command::CreateTenant { .. } => return None,
+        // Follow-up 5: lifecycle commands act on the tenant
+        // itself, which has no sync entity kind — and they are
+        // non-replicable, so no op ever asks.
+        Command::ArchiveTenant { .. } => return None,
+        Command::UnarchiveTenant { .. } => return None,
         Command::CreatePerson { person, .. } => (K::Person, person.to_string()),
         Command::CreateOrganization { organization, .. } => {
             (K::Organization, organization.to_string())
@@ -640,6 +832,12 @@ pub fn command_expected_revision(cmd: &Command) -> Option<Revision> {
             expected_revision, ..
         }
         | Command::RevokeRelationship {
+            expected_revision, ..
+        }
+        | Command::ArchiveTenant {
+            expected_revision, ..
+        }
+        | Command::UnarchiveTenant {
             expected_revision, ..
         } => Some(*expected_revision),
         Command::DefineForm {

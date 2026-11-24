@@ -21,6 +21,7 @@ pub mod mesh;
 pub mod messaging;
 pub mod policy;
 pub mod receipt;
+pub mod relationships;
 pub mod resources;
 pub mod store;
 pub mod sync;
@@ -54,16 +55,18 @@ pub use id::{
     AssignmentId, ContentDocumentId, ContentRevisionId, DependencyId, EventId, FileGrantId,
     FileReferenceId, FormDefinitionId, FormRevisionId, InventoryObservationId, MembershipId,
     MessageId, MilestoneId, NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId,
-    PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId,
-    ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
+    PersonId, PlaceId, ProjectId, RelationshipId, ReservationId, ResourceCommitmentId, ResourceId,
+    ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId,
+    WorkOrderId,
 };
 pub use identity::{AuthenticatedPrincipal, IdentityAssurance, IdentityBinding, Person};
 pub use kernel::{BindError, Kernel};
 pub use mesh::{
     command_entity, command_expected_revision, replicable_command, translate_expected_revision,
-    AppliedOpRecord, ConflictId, ConflictRecord, ConflictState, ConflictWinner, ImportOutcome,
-    MeshError, NodeId, NodeIdentity, OpEnvelope, OpRecord, PeerDeclaration, RecordedVerdict,
-    RejectionReason, SignedOp,
+    AppliedOpRecord, ConflictId, ConflictRecord, ConflictState, ConflictWinner, EffectiveVerdict,
+    ImportOutcome, MeshError, NodeId, NodeIdentity, OpEnvelope, OpRecord, PeerDeclaration,
+    ReVerdict, ReVerdictError, ReVerdictId, ReVerdictRecord, RecordedVerdict, RejectionReason,
+    SignedOp,
 };
 pub use messaging::{
     delivery_decision, Message, NotificationChannel, NotificationClass, NotificationPreference,
@@ -74,13 +77,19 @@ pub use receipt::{
     verify_chain, verify_chain_against_head, verify_chain_jsonl, verify_chain_jsonl_against_head,
     verify_tenant_export, ChainHead, Receipt, ReceiptDraft, ReceiptEvent,
 };
+pub use relationships::{
+    derive_view, live_declaration, DeclarationState, PeerAddress, PeerContact,
+    RelationshipDeclaration, RelationshipScope, RelationshipStatus, RelationshipView,
+};
 pub use resources::{
     committed_quantity, fulfilled_quantity, CommitmentState, InventoryObservation, Resource,
     ResourceCommitment, ResourceNeed, ResourceOffer,
 };
 pub use store::Repository;
 pub use sync::{SyncEntityKind, SyncRecord, SyncState};
-pub use tenant::{RoleDefinition, Tenant, TenantBoundary, TenantConfiguration, TenantContext};
+pub use tenant::{
+    RoleDefinition, Tenant, TenantBoundary, TenantConfiguration, TenantContext, TenantStatus,
+};
 pub use verdict::{
     AuthorizationVerdict, BoundaryViolation, DenyReason, ExecutionOutcome, ReadOutcome,
     RevisionConflict, UnknownReason,
