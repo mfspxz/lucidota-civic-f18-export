@@ -14,15 +14,16 @@
 //! (single-threaded `&mut self` commit = the transaction).
 
 use civic_core::capability::{CapabilityGrant, Membership, Role};
+use civic_core::content::{ContentDocument, ContentRevision};
 use civic_core::domain::{Assignment, Dependency, Milestone, Organization, Project, WorkOrder};
 use civic_core::events::{Event, Place, Reservation, Schedule, ScheduleOccurrence};
 use civic_core::forms::{FileAccessGrant, FileReference, FormDefinition, FormRevision, Submission};
 use civic_core::id::{
-    AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
-    FormRevisionId, InventoryObservationId, MembershipId, MessageId, MilestoneId,
-    NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId, PersonId, PlaceId,
-    ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId,
-    Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
+    AssignmentId, ContentDocumentId, ContentRevisionId, DependencyId, EventId, FileGrantId,
+    FileReferenceId, FormDefinitionId, FormRevisionId, InventoryObservationId, MembershipId,
+    MessageId, MilestoneId, NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId,
+    PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId,
+    ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 use civic_core::identity::{IdentityBinding, Person};
 use civic_core::messaging::{Message, NotificationChannel, NotificationPreference, OutboxEntry};
@@ -31,13 +32,13 @@ use civic_core::resources::{
     InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
 };
 use civic_core::store::{
-    AssignmentStore, DependencyStore, EventStore, FileAccessGrantStore, FileReferenceStore,
-    FormDefinitionStore, GrantStore, IdentityBindingStore, InventoryObservationStore,
-    MembershipStore, MessageStore, MilestoneStore, NotificationPreferenceStore, OccurrenceStore,
-    OrganizationStore, OutboxStore, PersonStore, PlaceStore, ProjectStore, ReceiptStore,
-    Repository, ReservationStore, ResourceCommitmentStore, ResourceNeedStore, ResourceOfferStore,
-    ResourceStore, RoleStore, ScheduleStore, StoreCapabilities, StoreError, SubmissionStore,
-    TenantStore, WorkOrderStore,
+    AssignmentStore, ContentDocumentStore, DependencyStore, EventStore, FileAccessGrantStore,
+    FileReferenceStore, FormDefinitionStore, GrantStore, IdentityBindingStore,
+    InventoryObservationStore, MembershipStore, MessageStore, MilestoneStore,
+    NotificationPreferenceStore, OccurrenceStore, OrganizationStore, OutboxStore, PersonStore,
+    PlaceStore, ProjectStore, ReceiptStore, Repository, ReservationStore, ResourceCommitmentStore,
+    ResourceNeedStore, ResourceOfferStore, ResourceStore, RoleStore, ScheduleStore,
+    StoreCapabilities, StoreError, SubmissionStore, TenantStore, WorkOrderStore,
 };
 use civic_core::tenant::Tenant;
 use sha2::{Digest, Sha256};
@@ -107,6 +108,8 @@ pub struct MemoryStore {
     messages: BTreeMap<Key, Message>,
     preferences: BTreeMap<Key, NotificationPreference>,
     outbox_entries: BTreeMap<Key, OutboxEntry>,
+    documents: BTreeMap<Key, ContentDocument>,
+    content_revisions: BTreeMap<Key, ContentRevision>,
     receipts: Vec<Receipt>,
     advertised: Option<StoreCapabilities>,
     /// Test-facing fault injection (Phase 6): when set,
@@ -207,6 +210,8 @@ impl MemoryStore {
             "messages": self.messages.values().collect::<Vec<_>>(),
             "preferences": self.preferences.values().collect::<Vec<_>>(),
             "outbox_entries": self.outbox_entries.values().collect::<Vec<_>>(),
+            "documents": self.documents.values().collect::<Vec<_>>(),
+            "content_revisions": self.content_revisions.values().collect::<Vec<_>>(),
             "receipts": self.receipts,
         });
         hex::encode(Sha256::digest(
@@ -1318,6 +1323,85 @@ impl OutboxStore for MemoryStore {
     }
 }
 
+impl ContentDocumentStore for MemoryStore {
+    fn get_document(
+        &self,
+        tenant: &TenantId,
+        id: &ContentDocumentId,
+    ) -> Result<Option<ContentDocument>, StoreError> {
+        Ok(self.documents.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_document(&self, id: &ContentDocumentId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .documents
+            .values()
+            .find(|d| d.id == *id)
+            .map(|d| d.tenant.clone()))
+    }
+    fn documents_of_kind(
+        &self,
+        tenant: &TenantId,
+        kind: &str,
+    ) -> Result<Vec<ContentDocument>, StoreError> {
+        Ok(self
+            .documents
+            .values()
+            .filter(|d| d.tenant == *tenant && d.kind == kind)
+            .cloned()
+            .collect())
+    }
+    fn commit_document(
+        &mut self,
+        expected: Option<Revision>,
+        document: ContentDocument,
+    ) -> Result<(), StoreError> {
+        let k = key(&document.tenant, document.id.as_str());
+        check_commit(
+            self.documents.get(&k).map(|d| d.revision),
+            expected,
+            "document",
+        )?;
+        self.documents.insert(k, document);
+        Ok(())
+    }
+    fn get_content_revision(
+        &self,
+        tenant: &TenantId,
+        id: &ContentRevisionId,
+    ) -> Result<Option<ContentRevision>, StoreError> {
+        Ok(self
+            .content_revisions
+            .get(&key(tenant, id.as_str()))
+            .cloned())
+    }
+    fn revisions_for_document(
+        &self,
+        tenant: &TenantId,
+        document: &ContentDocumentId,
+    ) -> Result<Vec<ContentRevision>, StoreError> {
+        Ok(self
+            .content_revisions
+            .values()
+            .filter(|r| r.tenant == *tenant && r.document == *document)
+            .cloned()
+            .collect())
+    }
+    fn commit_content_revision(
+        &mut self,
+        expected: Option<Revision>,
+        revision: ContentRevision,
+    ) -> Result<(), StoreError> {
+        let k = key(&revision.tenant, revision.id.as_str());
+        check_commit(
+            self.content_revisions.get(&k).map(|r| r.revision),
+            expected,
+            "content revision",
+        )?;
+        self.content_revisions.insert(k, revision);
+        Ok(())
+    }
+}
+
 impl ReceiptStore for MemoryStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
         Ok(self.receipts.clone())
@@ -1536,6 +1620,14 @@ fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
         "put_outbox_entry" => {
             let e: OutboxEntry = entity_from(entity)?;
             inner.commit_outbox_entry(expected_for(e.revision), e)
+        }
+        "put_document" => {
+            let d: ContentDocument = entity_from(entity)?;
+            inner.commit_document(expected_for(d.revision), d)
+        }
+        "put_content_revision" => {
+            let r: ContentRevision = entity_from(entity)?;
+            inner.commit_content_revision(expected_for(r.revision), r)
         }
         "append_receipt" => {
             let r: Receipt = entity_from(entity)?;
@@ -2406,6 +2498,64 @@ impl OutboxStore for AppendLogStore {
             "put_outbox_entry",
             entry,
             self.inner.commit_outbox_entry(expected, entry.clone())
+        )
+    }
+}
+
+impl ContentDocumentStore for AppendLogStore {
+    fn get_document(
+        &self,
+        tenant: &TenantId,
+        id: &ContentDocumentId,
+    ) -> Result<Option<ContentDocument>, StoreError> {
+        self.inner.get_document(tenant, id)
+    }
+    fn locate_document(&self, id: &ContentDocumentId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_document(id)
+    }
+    fn documents_of_kind(
+        &self,
+        tenant: &TenantId,
+        kind: &str,
+    ) -> Result<Vec<ContentDocument>, StoreError> {
+        self.inner.documents_of_kind(tenant, kind)
+    }
+    fn commit_document(
+        &mut self,
+        expected: Option<Revision>,
+        document: ContentDocument,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_document",
+            document,
+            self.inner.commit_document(expected, document.clone())
+        )
+    }
+    fn get_content_revision(
+        &self,
+        tenant: &TenantId,
+        id: &ContentRevisionId,
+    ) -> Result<Option<ContentRevision>, StoreError> {
+        self.inner.get_content_revision(tenant, id)
+    }
+    fn revisions_for_document(
+        &self,
+        tenant: &TenantId,
+        document: &ContentDocumentId,
+    ) -> Result<Vec<ContentRevision>, StoreError> {
+        self.inner.revisions_for_document(tenant, document)
+    }
+    fn commit_content_revision(
+        &mut self,
+        expected: Option<Revision>,
+        revision: ContentRevision,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_content_revision",
+            revision,
+            self.inner.commit_content_revision(expected, revision.clone())
         )
     }
 }
