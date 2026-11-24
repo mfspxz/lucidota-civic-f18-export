@@ -21,6 +21,9 @@ use crate::command::{object_type_for_action, Command, Request};
 use crate::domain::{
     Assignment, AssignmentState, Dependency, Milestone, MilestoneState, WorkOrder, WorkOrderState,
 };
+use crate::events::{
+    expand, Event, Place, Reservation, ReservationState, Schedule, ScheduleOccurrence,
+};
 use crate::id::{PersonId, Revision, RoleId, TenantId};
 use crate::identity::AuthenticatedPrincipal;
 use crate::policy::PolicyOutcome;
@@ -1343,6 +1346,324 @@ impl<S: Repository> Kernel<S> {
                     "",
                 )
             }
+            Command::CreatePlace { place, name, .. } => {
+                if let Ok(Some(_)) = self.store.get_place(tenant_id, place) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("place {place}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = Place {
+                    id: place.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    name: name.clone(),
+                };
+                if let Err(e) = self.store.commit_place(None, entity) {
+                    return self.map_store_error(e, "place");
+                }
+                self.executed(
+                    ReceiptEvent::PlaceCreated,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    place.as_str(),
+                    1,
+                    now,
+                    "",
+                )
+            }
+            Command::CreateEvent {
+                event,
+                title,
+                place,
+                ..
+            } => {
+                if let Some(p) = place {
+                    let _pl: Place = load!(
+                        self.store.get_place(tenant_id, p),
+                        self.store.locate_place(p),
+                        format!("place {p}")
+                    );
+                }
+                if let Ok(Some(_)) = self.store.get_event(tenant_id, event) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("event {event}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = Event {
+                    id: event.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    title: title.clone(),
+                    place: place.clone(),
+                };
+                if let Err(e) = self.store.commit_event(None, entity) {
+                    return self.map_store_error(e, "event");
+                }
+                self.executed(
+                    ReceiptEvent::EventCreated,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    event.as_str(),
+                    1,
+                    now,
+                    &match place {
+                        Some(p) => format!("place={p}"),
+                        None => String::new(),
+                    },
+                )
+            }
+            Command::DefineSchedule {
+                schedule,
+                event,
+                first_start,
+                interval_days,
+                occurrence_count,
+                duration_seconds,
+                capacity,
+                ..
+            } => {
+                let _e: Event = load!(
+                    self.store.get_event(tenant_id, event),
+                    self.store.locate_event(event),
+                    format!("event {event}")
+                );
+                if let Ok(Some(_)) = self.store.get_schedule(tenant_id, schedule) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("schedule {schedule}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = Schedule {
+                    id: schedule.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    event: event.clone(),
+                    first_start: *first_start,
+                    interval_days: *interval_days,
+                    occurrence_count: *occurrence_count,
+                    duration_seconds: *duration_seconds,
+                    capacity: *capacity,
+                };
+                // Expansion happens here, inside the transaction:
+                // the occurrences are materialised as part of the
+                // same act that defines the schedule, so a defined
+                // schedule never exists without its occurrences.
+                let occurrences = expand(&entity);
+                if let Err(e) = self.store.commit_schedule(None, entity) {
+                    return self.map_store_error(e, "schedule");
+                }
+                for occ in occurrences {
+                    if let Err(e) = self.store.commit_occurrence(None, occ) {
+                        return self.map_store_error(e, "occurrence");
+                    }
+                }
+                self.executed(
+                    ReceiptEvent::ScheduleDefined,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    schedule.as_str(),
+                    1,
+                    now,
+                    &format!(
+                        "event={event} occurrences={occurrence_count} first_start={first_start} capacity={}",
+                        match capacity {
+                            Some(c) => c.to_string(),
+                            None => "uncapped".to_string(),
+                        }
+                    ),
+                )
+            }
+            Command::ReserveOccurrence {
+                reservation,
+                occurrence,
+                person,
+                ..
+            } => {
+                let mut occ: ScheduleOccurrence = load!(
+                    self.store.get_occurrence(tenant_id, occurrence),
+                    self.store.locate_occurrence(occurrence),
+                    format!("occurrence {occurrence}")
+                );
+                let _p: crate::identity::Person = load!(
+                    self.store.get_person(tenant_id, person),
+                    self.store.locate_person(person),
+                    format!("person {person}")
+                );
+                // One live hold per person per occurrence: a
+                // second hold is not a second seat.
+                let held = match self.store.reservations_for_occurrence(tenant_id, occurrence) {
+                    Ok(rs) => rs,
+                    Err(e) => return self.unknown_store(e),
+                };
+                if let Some(existing) = held
+                    .iter()
+                    .find(|r| &r.person == person && r.state == ReservationState::Held)
+                {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("reservation {}", existing.id),
+                            detail: format!(
+                                "person {person} already holds a reservation on occurrence {occurrence}"
+                            ),
+                        },
+                        now,
+                    );
+                }
+                if let Ok(Some(_)) = self.store.get_reservation(tenant_id, reservation) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("reservation {reservation}"),
+                        },
+                        now,
+                    );
+                }
+                // THE CAPACITY CLAIM (ST-03). The check reads the
+                // occurrence as loaded *inside this transaction*
+                // and the increment commits against the revision
+                // just read — `execute` is the transaction boundary
+                // (§9), so no other claim can interleave between
+                // the check and the commit. There is no earlier
+                // read to race: the command carried no capacity
+                // observation, and the store surface offers none.
+                if let Some(cap) = occ.capacity {
+                    if occ.seats_taken >= cap {
+                        return self.deny_receipted(
+                            tenant_id,
+                            Some(principal),
+                            cmd,
+                            DenyReason::CapacityExhausted {
+                                entity: format!("occurrence {occurrence}"),
+                                capacity: cap,
+                            },
+                            now,
+                        );
+                    }
+                }
+                // Claim the seat BEFORE recording the holder: if
+                // the second commit fails, a seat leaks (fail
+                // closed — a lost seat, never an oversell).
+                let occ_rev = occ.revision;
+                occ.seats_taken += 1;
+                occ.revision = occ.revision.next();
+                let seat = occ.seats_taken;
+                if let Err(e) = self.store.commit_occurrence(Some(occ_rev), occ) {
+                    return self.map_store_error(e, "occurrence");
+                }
+                let entity = Reservation {
+                    id: reservation.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    occurrence: occurrence.clone(),
+                    person: person.clone(),
+                    state: ReservationState::Held,
+                };
+                if let Err(e) = self.store.commit_reservation(None, entity) {
+                    return self.map_store_error(e, "reservation");
+                }
+                self.executed(
+                    ReceiptEvent::OccurrenceReserved,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    reservation.as_str(),
+                    1,
+                    now,
+                    &format!("occurrence={occurrence} person={person} seat={seat}"),
+                )
+            }
+            Command::CancelReservation {
+                reservation,
+                expected_revision,
+                ..
+            } => {
+                let mut r: Reservation = load!(
+                    self.store.get_reservation(tenant_id, reservation),
+                    self.store.locate_reservation(reservation),
+                    format!("reservation {reservation}")
+                );
+                subject_check!(Some(&r.person));
+                if r.state != ReservationState::Held {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("reservation {reservation}"),
+                            detail: format!("state {:?} is not Held", r.state),
+                        },
+                        now,
+                    );
+                }
+                if r.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("reservation {reservation}"),
+                        expected: expected_revision.0,
+                        actual: r.revision.0,
+                    });
+                }
+                let mut occ: ScheduleOccurrence = load!(
+                    self.store.get_occurrence(tenant_id, &r.occurrence),
+                    self.store.locate_occurrence(&r.occurrence),
+                    format!("occurrence {}", r.occurrence)
+                );
+                // Release in the fail-closed order: cancel the
+                // hold first, then free the seat. A failure
+                // between the two leaks a seat; the reverse order
+                // could free a seat whose hold still stands.
+                // Invariant: a Held reservation implies
+                // seats_taken >= 1 — every Held hold incremented
+                // exactly once, inside its own claim transaction.
+                debug_assert!(occ.seats_taken >= 1);
+                let r_rev = r.revision;
+                r.state = ReservationState::Cancelled;
+                r.revision = r.revision.next();
+                let new_rev = r.revision.0;
+                if let Err(e) = self.store.commit_reservation(Some(r_rev), r) {
+                    return self.map_store_error(e, "reservation");
+                }
+                let occ_rev = occ.revision;
+                occ.seats_taken = occ.seats_taken.saturating_sub(1);
+                occ.revision = occ.revision.next();
+                if let Err(e) = self.store.commit_occurrence(Some(occ_rev), occ) {
+                    return self.map_store_error(e, "occurrence");
+                }
+                self.executed(
+                    ReceiptEvent::ReservationCancelled,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    reservation.as_str(),
+                    new_rev,
+                    now,
+                    "",
+                )
+            }
             Command::CreateTenant { .. } => {
                 unreachable!("CreateTenant handled by its own path")
             }
@@ -1519,6 +1840,11 @@ fn command_object_id(cmd: &Command) -> String {
         Command::RemoveDependency { dependency, .. } => dependency.to_string(),
         Command::CreateMilestone { milestone, .. } => milestone.to_string(),
         Command::AchieveMilestone { milestone, .. } => milestone.to_string(),
+        Command::CreatePlace { place, .. } => place.to_string(),
+        Command::CreateEvent { event, .. } => event.to_string(),
+        Command::DefineSchedule { schedule, .. } => schedule.to_string(),
+        Command::ReserveOccurrence { occurrence, .. } => occurrence.to_string(),
+        Command::CancelReservation { reservation, .. } => reservation.to_string(),
     }
 }
 
@@ -1554,6 +1880,7 @@ fn dependency_reaches(
 fn command_carried_subject(cmd: &Command) -> Option<&PersonId> {
     match cmd {
         Command::GrantMembership { person, .. } => Some(person),
+        Command::ReserveOccurrence { person, .. } => Some(person),
         _ => None,
     }
 }
