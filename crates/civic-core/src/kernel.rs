@@ -4882,7 +4882,17 @@ impl<S: Repository> Kernel<S> {
     /// membership they hold in the tenant. A suspended membership
     /// contributes nothing (autopsy row 8: suspension releases the
     /// member's commitments; authority pauses with it).
-    fn effective_capabilities(
+    ///
+    /// This is the pipeline's own computation, exposed as a read
+    /// (the followup-4 composition point): the hosted tool binding
+    /// gathers a caller's set here and evaluates it with
+    /// `Capability::permits` at minting time. The accessor confers
+    /// no authority — it creates nothing, receipts nothing, and
+    /// widens nothing: the values it returns are exactly the ones
+    /// stage 4 of `execute` would test, and any use of them still
+    /// has to pass the predicate at the use site. A read: appends
+    /// nothing.
+    pub fn effective_capabilities(
         &self,
         tenant: &TenantId,
         person: &PersonId,
