@@ -90,6 +90,7 @@ dependencies = [
  "civic-core",
  "civic-host",
  "civic-store",
+ "ed25519-dalek",
  "hex",
  "organelle-manifest",
  "rand_core",

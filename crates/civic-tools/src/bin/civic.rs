@@ -26,9 +26,49 @@
 //!   by `Host::start` — adapter provisioning, the standing
 //!   Phase 8 gives bindings. The printed token is the
 //!   invitee's local credential, handed over by the inviter.
+//! - `civic repair-invite <name>` completes an invitation
+//!   whose process died between its two halves: the
+//!   `PersonCreated` receipt is in the chain but no binding
+//!   was ever written to the configuration (re-running
+//!   `invite` there surfaces the kernel's AlreadyExists
+//!   denial and writes nothing). Repair detects the tear
+//!   from the deployment's own records — the chain and the
+//!   configuration — and provisions exactly the missing
+//!   half: ONE `IdentityBinding` and its credential, through
+//!   `Host::start`'s agree-or-refuse, verified from the log
+//!   alone (binding on record; the chain untouched — the
+//!   invitation's receipt already exists, and a binding is
+//!   a deployment record, not a receipt). It refuses, and
+//!   changes nothing, when the person already has a binding
+//!   (a healthy deployment; repair is idempotent) or was
+//!   never created (repair completes invitations, it cannot
+//!   create a person).
 //! - `civic serve` runs the deployment: the host binary's
 //!   shape (open log, `Host::start`, serve) pointed at a
 //!   deployment directory instead of loose paths.
+//! - `civic mesh …` is §27's optional infrastructure over
+//!   Phase 10's mesh, in the same projection idiom:
+//!   `mesh enable` provisions the deployment's node signing
+//!   identity (a seed in `mesh.json`, mode 0600 — deployment
+//!   secret material of the same class as `config.json`'s
+//!   tokens); `mesh offer` writes a pairing artifact — the
+//!   node's signed identity/address declaration — for an
+//!   operator to carry to a peer; `mesh pair --with <file>`
+//!   imports one: the signature is verified against the
+//!   public key the artifact itself declares (the signature
+//!   is what proves the artifact was issued by that key's
+//!   holder), and the pairing is recorded as a
+//!   `PeerDeclaration` provisioned through
+//!   `Kernel::bind_mesh` — the only sanctioned path, the
+//!   same agree-or-refuse deployment-record standing as
+//!   bootstrap grants and identity bindings. `mesh export`
+//!   / `mesh import` exchange signed operations as files,
+//!   validated by `Kernel::import_op`'s independent
+//!   re-execution, exactly as Phase 10 specifies; `mesh
+//!   peers` lists the declarations on record. There is no
+//!   `mesh unpair`: the mesh has no peer-removal concept
+//!   (`PeerStore` is record-only), and this surface does not
+//!   invent one.
 //!
 //! Fail-closed throughout, in the deployment boundary's own
 //! idiom: init over an existing deployment refuses rather
@@ -38,14 +78,16 @@
 //! partial one.
 
 use civic_core::capability::{Capability, CapabilityGrant, ObjectScope, SubjectScope};
-use civic_core::store::IdentityBindingStore;
+use civic_core::store::{IdentityBindingStore, PeerStore};
 use civic_core::{
-    Command, ExecutionOutcome, IdentityAssurance, IdentityBinding, PersonId, ReceiptEvent,
-    Revision, RoleDefinition, TenantConfiguration, TenantId,
+    Command, ExecutionOutcome, IdentityAssurance, IdentityBinding, ImportOutcome, Kernel, NodeId,
+    NodeIdentity, PeerDeclaration, PersonId, ReceiptEvent, Revision, RoleDefinition, SignedOp,
+    TenantConfiguration, TenantId,
 };
 use civic_host::http::HttpRequest;
 use civic_host::{Credential, Host, HostConfig};
 use civic_store::AppendLogStore;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use organelle_manifest::MutationClass;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -505,6 +547,610 @@ fn cmd_invite(dir: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- repair
+
+/// Complete a torn invitation: the person is on the chain
+/// (invite's receipted half executed) but no binding was
+/// ever written to the configuration (its provisioning half
+/// did not). Detection reads only the deployment's own
+/// records — the receipt chain in the log and the bindings
+/// in the configuration — and the completion is invite's
+/// second half, unchanged: one binding + one credential
+/// into the configuration, provisioned by `Host::start`,
+/// verified from the log alone. No command executes: the
+/// person already exists, a second `CreatePerson` would be
+/// the kernel's AlreadyExists denial, and the chain must
+/// not grow — the invitation's receipt is already there.
+fn cmd_repair_invite(dir: &Path, name: &str) -> Result<(), String> {
+    use civic_core::store::ReceiptStore as _;
+
+    let meta = read_meta(dir)?;
+    let mut config = read_config(dir)?;
+    let tenant = TenantId::new(meta.tenant.clone());
+    let person = slugify(name);
+    if person.is_empty() {
+        return Err("repair-invite name produces an empty person id".to_string());
+    }
+    // Refusal, first: a binding (or its credential) already
+    // in the configuration means this person is not torn.
+    // Repair never mints a second binding — running it on a
+    // healthy deployment, or twice on a torn one, changes
+    // nothing.
+    if config
+        .bindings
+        .iter()
+        .any(|b| b.id == binding_id(&person) || b.person == PersonId::new(person.clone()))
+        || config
+            .credentials
+            .iter()
+            .any(|c| c.binding == binding_id(&person))
+    {
+        return Err(format!(
+            "{person} already has a binding in {} (one binding per person); \
+             repair provisions nothing for a bound person — nothing changed",
+            meta.tenant
+        ));
+    }
+
+    // Detection: the invitation's receipted half lives in
+    // the chain. No PersonCreated receipt naming this person
+    // means there is no torn invitation to complete.
+    let log_path = dir.join(&meta.log);
+    let store =
+        AppendLogStore::open(log_path.clone()).map_err(|e| format!("cannot open log: {e:?}"))?;
+    let receipts = store
+        .receipts()
+        .map_err(|e| format!("receipt read failed: {e:?}"))?;
+    let created = receipts.iter().find(|r| {
+        r.tenant == tenant && r.event == ReceiptEvent::PersonCreated && r.entity == person
+    });
+    let Some(created) = created else {
+        return Err(format!(
+            "no PersonCreated receipt for {person} in {}'s chain — repair completes \
+             an invitation whose receipted half already happened; it cannot create \
+             the person (run `civic invite` for a new pal) — nothing changed",
+            meta.tenant
+        ));
+    };
+    let created_seq = created.seq;
+
+    // Refusal, second: a binding for this person may already
+    // be on record in the store (provisioned under a
+    // configuration that was later reverted, or written by
+    // hand). If it is the binding repair would provision,
+    // the tear is the mirror image — the configuration lost
+    // what the store holds — and completing the
+    // configuration is still exactly one binding. If it
+    // disagrees, the disagreement is the operator's to
+    // resolve; repair will not overwrite it.
+    let binding = make_binding(&tenant, &person);
+    match store
+        .get_binding(&tenant, &binding.id)
+        .map_err(|e| format!("binding read failed: {e:?}"))?
+    {
+        Some(existing) if existing == binding => {}
+        Some(_) => {
+            return Err(format!(
+                "a binding for {} is already on record in the store and disagrees \
+                 with the one repair would provision — repair will not overwrite \
+                 a disagreement; resolve the store record first — nothing changed",
+                binding.id
+            ))
+        }
+        None => {}
+    }
+    drop(store);
+    let receipts_before = receipts.len();
+
+    // The completion: exactly the provisioning half invite
+    // never reached. One binding + one credential join the
+    // configuration; Host::start provisions the binding into
+    // the store, agree-or-refuse.
+    let credential = make_credential(&tenant, &person);
+    let invitee_token = credential.token.clone();
+    config.bindings.push(binding.clone());
+    config.credentials.push(credential);
+    write_private(
+        &dir.join(CONFIG_FILE),
+        &serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?,
+    )?;
+    let store = AppendLogStore::open(log_path).map_err(|e| format!("cannot reopen log: {e:?}"))?;
+    let host = Host::start(store, config).map_err(|e| format!("refusing to start: {e:?}"))?;
+    let receipts_after = host.kernel_receipts().len();
+    drop(host);
+
+    // Verify from the log alone, invite's standard: the
+    // binding is on record, and the chain is the invitation's
+    // own history — repair added no receipt to it.
+    let store =
+        AppendLogStore::open(dir.join(&meta.log)).map_err(|e| format!("cannot open log: {e:?}"))?;
+    let on_record = store
+        .get_binding(&tenant, &binding.id)
+        .map_err(|e| format!("binding read failed: {e:?}"))?;
+    if on_record.as_ref() != Some(&binding) {
+        return Err("provisioned binding is not on record in the store".to_string());
+    }
+    if receipts_after != receipts_before {
+        return Err(format!(
+            "receipt chain grew by {} during repair, expected 0 — a binding is a \
+             deployment record, not a receipt",
+            receipts_after as i64 - receipts_before as i64
+        ));
+    }
+
+    println!("repaired the invitation for {person} to {}", meta.tenant);
+    println!(
+        "  the PersonCreated receipt (seq {created_seq}) was already in the chain; \
+         no new receipt was written"
+    );
+    println!("  their credential token: {invitee_token}");
+    println!("  hand it to them once; it is their local identity for this deployment.");
+    Ok(())
+}
+
+// ---------------------------------------------------------------- mesh
+
+const MESH_FILE: &str = "mesh.json";
+const PAIRING_KIND: &str = "civic-pairing/1";
+
+/// CLI bookkeeping for a mesh-enabled deployment: its node
+/// name and its Ed25519 seed (hex, 32 bytes). The seed is
+/// deployment secret material — `mesh.json` is written mode
+/// 0600, the seed never leaves the deployment, and the only
+/// thing that crosses to a peer is the public half, inside a
+/// signed pairing artifact. The kernel never reads this
+/// file; the CLI derives the `NodeIdentity` from it at bind
+/// time, the way it derives principals from `config.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MeshMeta {
+    version: u32,
+    node: String,
+    seed: String,
+}
+
+/// A pairing artifact: one node's signed identity/address
+/// declaration, carried between deployments by the operator
+/// (a file both sides import — the mesh itself makes no
+/// network assumption beyond Phase 10's signed ops). The
+/// signature covers the canonical serialisation of every
+/// other field, so the artifact proves it was issued by the
+/// holder of the secret half of the very key it declares:
+/// nobody can declare a key they do not hold, and any edit
+/// after issuance invalidates it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PairingArtifact {
+    kind: String,
+    node: String,
+    tenant: String,
+    /// Ed25519 public key, hex (32 bytes).
+    public_key: String,
+    /// The issuing deployment's configured bind address —
+    /// informational reachability data (§27's "addresses");
+    /// the mesh transport in this lane is operator-carried
+    /// files, and nothing dials this address.
+    address: String,
+    /// Ed25519 signature over `signing_bytes`, hex.
+    signature: String,
+}
+
+impl PairingArtifact {
+    /// The canonical bytes the signature covers: the
+    /// artifact's fields in declaration order, signature
+    /// excluded — the `OpEnvelope::canonical_bytes`
+    /// discipline.
+    fn signing_bytes(&self) -> Vec<u8> {
+        let body = serde_json::json!({
+            "kind": self.kind,
+            "node": self.node,
+            "tenant": self.tenant,
+            "public_key": self.public_key,
+            "address": self.address,
+        });
+        serde_json::to_string(&body)
+            .expect("pairing body serialises")
+            .into_bytes()
+    }
+
+    /// Strict verification against the artifact's own
+    /// declared public key — the `SignedOp::verify`
+    /// discipline at the pairing boundary.
+    fn verify(&self) -> bool {
+        let Ok(key_bytes) = hex::decode(&self.public_key) else {
+            return false;
+        };
+        let Ok(key_array): Result<[u8; 32], _> = key_bytes.try_into() else {
+            return false;
+        };
+        let Ok(verifying_key) = VerifyingKey::from_bytes(&key_array) else {
+            return false;
+        };
+        let Ok(sig_bytes) = hex::decode(&self.signature) else {
+            return false;
+        };
+        let Ok(sig_array): Result<[u8; 64], _> = sig_bytes.try_into() else {
+            return false;
+        };
+        verifying_key
+            .verify_strict(&self.signing_bytes(), &Signature::from_bytes(&sig_array))
+            .is_ok()
+    }
+}
+
+fn read_mesh(dir: &Path) -> Result<MeshMeta, String> {
+    let path = dir.join(MESH_FILE);
+    let text = std::fs::read_to_string(&path).map_err(|_| {
+        format!(
+            "MeshNotEnabled: no mesh identity at {} (missing {}); run `civic mesh enable` first",
+            dir.display(),
+            MESH_FILE
+        )
+    })?;
+    serde_json::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))
+}
+
+fn mesh_seed(mesh: &MeshMeta) -> Result<[u8; 32], String> {
+    let bytes =
+        hex::decode(&mesh.seed).map_err(|e| format!("mesh seed in {MESH_FILE} is not hex: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("mesh seed in {MESH_FILE} is not 32 bytes"))
+}
+
+fn mesh_identity(mesh: &MeshMeta) -> Result<NodeIdentity, String> {
+    Ok(NodeIdentity::from_seed_bytes(
+        NodeId::new(mesh.node.clone()),
+        &mesh_seed(mesh)?,
+    ))
+}
+
+/// Open the deployment's kernel the mesh way: the store over
+/// the deployment log, bound with the deployment's bootstrap
+/// grants, its node identity, and any EXTRA peer
+/// declarations to provision (recorded agree-or-refuse by
+/// `Kernel::bind_mesh` — declarations already on record in
+/// the store are the store's, and bind does not need them
+/// repeated).
+fn open_mesh_kernel(
+    dir: &Path,
+    extra_peers: Vec<PeerDeclaration>,
+) -> Result<(Kernel<AppendLogStore>, DeploymentMeta, MeshMeta), String> {
+    let meta = read_meta(dir)?;
+    let config = read_config(dir)?;
+    let mesh = read_mesh(dir)?;
+    let identity = mesh_identity(&mesh)?;
+    let store =
+        AppendLogStore::open(dir.join(&meta.log)).map_err(|e| format!("cannot open log: {e:?}"))?;
+    let kernel = Kernel::bind_mesh(
+        store,
+        config.bootstrap_grants.clone(),
+        Some(identity),
+        extra_peers,
+    )
+    .map_err(|e| format!("refusing to bind: {e:?}"))?;
+    Ok((kernel, meta, mesh))
+}
+
+fn cmd_mesh_enable(dir: &Path, node: Option<String>) -> Result<(), String> {
+    let meta = read_meta(dir)?;
+    if dir.join(MESH_FILE).exists() {
+        return Err(format!(
+            "AlreadyEnabled: a mesh identity already exists at {}; refusing to re-key \
+             the deployment (remove {} yourself if you mean to start over)",
+            dir.display(),
+            MESH_FILE
+        ));
+    }
+    let node = node.unwrap_or_else(|| meta.tenant.clone());
+    if node.is_empty() || slugify(&node) != node {
+        return Err(format!(
+            "node name {node:?} must be a slug (lowercase letters, digits, dashes)"
+        ));
+    }
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    let mesh = MeshMeta {
+        version: 1,
+        node: node.clone(),
+        seed: hex::encode(seed),
+    };
+    write_private(
+        &dir.join(MESH_FILE),
+        &serde_json::to_string_pretty(&mesh).map_err(|e| e.to_string())?,
+    )?;
+    let identity = mesh_identity(&mesh)?;
+    println!("mesh enabled at {}", dir.display());
+    println!("  node:       {node}");
+    println!("  public key: {}", identity.public_key_hex());
+    println!(
+        "  the seed stays in {} (mode 0600); it never leaves this deployment.",
+        MESH_FILE
+    );
+    println!(
+        "  next: civic mesh offer --dir {} --out pairing-{node}.json, and carry the file to your peer",
+        dir.display()
+    );
+    Ok(())
+}
+
+fn cmd_mesh_offer(dir: &Path, out: &Path) -> Result<(), String> {
+    let meta = read_meta(dir)?;
+    let config = read_config(dir)?;
+    let mesh = read_mesh(dir)?;
+    let identity = mesh_identity(&mesh)?;
+    let mut artifact = PairingArtifact {
+        kind: PAIRING_KIND.to_string(),
+        node: mesh.node.clone(),
+        tenant: meta.tenant.clone(),
+        public_key: identity.public_key_hex(),
+        address: config.bind_addr.clone(),
+        signature: String::new(),
+    };
+    let signing_key = SigningKey::from_bytes(&mesh_seed(&mesh)?);
+    artifact.signature = hex::encode(signing_key.sign(&artifact.signing_bytes()).to_bytes());
+    std::fs::write(
+        out,
+        serde_json::to_string_pretty(&artifact).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!("pairing artifact written to {}", out.display());
+    println!("  node: {}  tenant: {}", artifact.node, artifact.tenant);
+    println!("  public key: {}", artifact.public_key);
+    println!("  carry this file to the peer deployment; they run:");
+    println!("    civic mesh pair --with {}", out.display());
+    Ok(())
+}
+
+fn cmd_mesh_pair(dir: &Path, file: &Path) -> Result<(), String> {
+    let meta = read_meta(dir)?;
+    let mesh = read_mesh(dir)?;
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| format!("cannot read pairing artifact {}: {e}", file.display()))?;
+    let artifact: PairingArtifact = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid pairing artifact {}: {e}", file.display()))?;
+    if artifact.kind != PAIRING_KIND {
+        return Err(format!(
+            "PairingKindUnknown: {} declares kind {:?}, this build reads {PAIRING_KIND:?}",
+            file.display(),
+            artifact.kind
+        ));
+    }
+    // Refusals, typed, in the import discipline's order of
+    // damningness for declarations: self, tenant, signature,
+    // the record.
+    if artifact.node == mesh.node {
+        return Err(format!(
+            "PairingWithSelf: the artifact names this deployment's own node ({}) — \
+             a node cannot be its own peer; nothing changed",
+            mesh.node
+        ));
+    }
+    if artifact.tenant != meta.tenant {
+        return Err(format!(
+            "PairingTenantMismatch: the artifact declares a peer for tenant {}, \
+             but this deployment hosts {}; peer declarations are per-tenant and \
+             this deployment hosts exactly one — nothing changed",
+            artifact.tenant, meta.tenant
+        ));
+    }
+    if !artifact.verify() {
+        return Err(
+            "PairingSignatureInvalid: the artifact's signature does not verify against \
+             its own declared public key — it was not issued by that key's holder, or \
+             it was edited after issuance; nothing changed"
+                .to_string(),
+        );
+    }
+    let tenant = TenantId::new(meta.tenant.clone());
+    let declaration = PeerDeclaration {
+        node: NodeId::new(artifact.node.clone()),
+        tenant: tenant.clone(),
+        public_key: artifact.public_key.clone(),
+    };
+    // The record, read before any write: re-pairing is a
+    // refusal at this surface (the CLI's standing convention
+    // — re-init and re-invite refuse too), whether the key
+    // agrees or not; a different key is the kernel's own
+    // named disagreement.
+    let store =
+        AppendLogStore::open(dir.join(&meta.log)).map_err(|e| format!("cannot open log: {e:?}"))?;
+    let existing = store
+        .get_peer(&tenant, &declaration.node)
+        .map_err(|e| format!("peer read failed: {e:?}"))?;
+    drop(store);
+    if let Some(existing) = existing {
+        if existing.public_key == declaration.public_key {
+            return Err(format!(
+                "AlreadyPaired: {} is already this deployment's peer for {} with this \
+                 key; nothing changed",
+                declaration.node, meta.tenant
+            ));
+        }
+        return Err(format!(
+            "PeerDisagreement: {} is already declared for {} with a DIFFERENT key — \
+             re-keying a peer is a new trust decision, not a pairing; nothing changed",
+            declaration.node, meta.tenant
+        ));
+    }
+    // Record the pairing: provisioned through bind_mesh, the
+    // only path that writes peer declarations (deployment
+    // records, agree-or-refuse at the store). No back door:
+    // this surface never touches the log itself.
+    let (kernel, _, _) = open_mesh_kernel(dir, vec![declaration.clone()])?;
+    drop(kernel);
+    // Verify from the log alone, the invite idiom: the
+    // declaration is on record in the store.
+    let store =
+        AppendLogStore::open(dir.join(&meta.log)).map_err(|e| format!("cannot open log: {e:?}"))?;
+    let on_record = store
+        .get_peer(&tenant, &declaration.node)
+        .map_err(|e| format!("peer read failed: {e:?}"))?;
+    if on_record.as_ref() != Some(&declaration) {
+        return Err("recorded peer declaration is not on record in the store".to_string());
+    }
+    println!(
+        "paired with {} for tenant {}",
+        declaration.node, meta.tenant
+    );
+    println!("  public key: {}", declaration.public_key);
+    println!("  address (as declared): {}", artifact.address);
+    println!("  the pairing is on record in this deployment's log; the peer must pair back before either side's operations validate at the other.");
+    Ok(())
+}
+
+fn cmd_mesh_peers(dir: &Path) -> Result<(), String> {
+    let meta = read_meta(dir)?;
+    let mesh = read_mesh(dir)?;
+    let tenant = TenantId::new(meta.tenant.clone());
+    let store =
+        AppendLogStore::open(dir.join(&meta.log)).map_err(|e| format!("cannot open log: {e:?}"))?;
+    let peers = store
+        .peers_in_tenant(&tenant)
+        .map_err(|e| format!("peer read failed: {e:?}"))?;
+    println!(
+        "node {} — {} peer(s) declared for {}:",
+        mesh.node,
+        peers.len(),
+        meta.tenant
+    );
+    for peer in peers {
+        println!("  {}  key {}", peer.node, peer.public_key);
+    }
+    Ok(())
+}
+
+fn cmd_mesh_export(dir: &Path, out: &Path, after: u64) -> Result<(), String> {
+    let (kernel, meta, mesh) = open_mesh_kernel(dir, Vec::new())?;
+    let tenant = TenantId::new(meta.tenant.clone());
+    let ops = kernel
+        .export_ops(&tenant, after)
+        .map_err(|e| format!("export failed: {e:?}"))?;
+    std::fs::write(
+        out,
+        serde_json::to_string_pretty(&ops).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!(
+        "exported {} signed operation(s) from node {} (tenant {}, after seq {}) to {}",
+        ops.len(),
+        mesh.node,
+        meta.tenant,
+        after,
+        out.display()
+    );
+    Ok(())
+}
+
+fn cmd_mesh_import(dir: &Path, file: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| format!("cannot read operations file {}: {e}", file.display()))?;
+    let ops: Vec<SignedOp> = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid operations file {}: {e}", file.display()))?;
+    let (mut kernel, meta, mesh) = open_mesh_kernel(dir, Vec::new())?;
+    let mut applied = 0usize;
+    let mut recorded = 0usize;
+    let mut rejected = 0usize;
+    let mut conflicted = 0usize;
+    let mut unknown = 0usize;
+    for op in &ops {
+        let outcome = kernel.import_op(op, now());
+        let verdict = match &outcome {
+            ImportOutcome::Applied(_) => {
+                applied += 1;
+                "Applied".to_string()
+            }
+            ImportOutcome::AlreadyRecorded(v) => {
+                recorded += 1;
+                format!("AlreadyRecorded({v:?})")
+            }
+            ImportOutcome::RejectedRemote { reason, .. } => {
+                rejected += 1;
+                format!("RejectedRemote({reason:?})")
+            }
+            ImportOutcome::Conflicted { conflict, .. } => {
+                conflicted += 1;
+                format!("Conflicted({conflict})")
+            }
+            ImportOutcome::Unknown(why) => {
+                unknown += 1;
+                format!("Unknown({why:?})")
+            }
+        };
+        println!("  {} -> {verdict}", op.op_id());
+    }
+    println!(
+        "import at node {} (tenant {}): {} operation(s) — {applied} applied, \
+         {recorded} already recorded, {rejected} rejected, {conflicted} conflicted, \
+         {unknown} unknown",
+        mesh.node,
+        meta.tenant,
+        ops.len()
+    );
+    if unknown > 0 {
+        return Err(format!(
+            "{unknown} operation(s) ended Unknown (infrastructure failure mid-validation); \
+             nothing about them was decided — fix the cause and re-import"
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_mesh(rest: &[String]) -> Result<(), String> {
+    let verb = rest.first().cloned().unwrap_or_default();
+    let args = &rest[1.min(rest.len())..];
+    let dir = || -> Result<PathBuf, String> {
+        Ok(PathBuf::from(
+            take_flag(args, "--dir")?.unwrap_or_else(|| "civic".to_string()),
+        ))
+    };
+    match verb.as_str() {
+        "enable" => {
+            reject_unknown(args, &["--dir", "--node"])?;
+            cmd_mesh_enable(&dir()?, take_flag(args, "--node")?)
+        }
+        "offer" => {
+            reject_unknown(args, &["--dir", "--out"])?;
+            let mesh = read_mesh(&dir()?)?;
+            let out = take_flag(args, "--out")?
+                .unwrap_or_else(|| format!("civic-pairing-{}.json", mesh.node));
+            cmd_mesh_offer(&dir()?, &PathBuf::from(out))
+        }
+        "pair" => {
+            reject_unknown(args, &["--dir", "--with"])?;
+            let file = take_flag(args, "--with")?
+                .ok_or_else(|| format!("mesh pair needs --with <pairing artifact>\n{}", usage()))?;
+            cmd_mesh_pair(&dir()?, &PathBuf::from(file))
+        }
+        "peers" => {
+            reject_unknown(args, &["--dir"])?;
+            cmd_mesh_peers(&dir()?)
+        }
+        "export" => {
+            reject_unknown(args, &["--dir", "--out", "--after"])?;
+            let after = take_flag(args, "--after")?
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map_err(|_| format!("--after needs a chain position, got {s:?}"))
+                })
+                .transpose()?
+                .unwrap_or(0);
+            let out = take_flag(args, "--out")?.unwrap_or_else(|| "civic-ops.json".to_string());
+            cmd_mesh_export(&dir()?, &PathBuf::from(out), after)
+        }
+        "import" => {
+            reject_unknown(args, &["--dir", "--from"])?;
+            let file = take_flag(args, "--from")?.ok_or_else(|| {
+                format!("mesh import needs --from <operations file>\n{}", usage())
+            })?;
+            cmd_mesh_import(&dir()?, &PathBuf::from(file))
+        }
+        other => Err(format!(
+            "unknown mesh verb {other:?} (enable / offer / pair / peers / export / import — \
+             there is no unpair: the mesh has no peer-removal concept)\n{}",
+            usage()
+        )),
+    }
+}
+
 // ---------------------------------------------------------------- serve
 
 fn cmd_serve(dir: &Path) -> Result<(), String> {
@@ -525,7 +1171,7 @@ fn cmd_serve(dir: &Path) -> Result<(), String> {
 // ---------------------------------------------------------------- main
 
 fn usage() -> String {
-    "usage:\n  civic init [--dir <path>] [--tenant <id>] [--name <founder name>] [--bind <addr>]\n  civic invite <name> [--dir <path>]\n  civic serve [--dir <path>]".to_string()
+    "usage:\n  civic init [--dir <path>] [--tenant <id>] [--name <founder name>] [--bind <addr>]\n  civic invite <name> [--dir <path>]\n  civic repair-invite <name> [--dir <path>]\n  civic serve [--dir <path>]\n  civic mesh enable [--dir <path>] [--node <name>]\n  civic mesh offer [--dir <path>] [--out <pairing artifact>]\n  civic mesh pair --with <pairing artifact> [--dir <path>]\n  civic mesh peers [--dir <path>]\n  civic mesh export [--dir <path>] [--out <operations file>] [--after <seq>]\n  civic mesh import --from <operations file> [--dir <path>]".to_string()
 }
 
 fn take_flag(args: &[String], flag: &str) -> Result<Option<String>, String> {
@@ -598,12 +1244,23 @@ fn run(argv: Vec<String>) -> Result<(), String> {
                 PathBuf::from(take_flag(&rest, "--dir")?.unwrap_or_else(|| "civic".to_string()));
             cmd_invite(&dir, &name)
         }
+        "repair-invite" => {
+            reject_unknown(&rest, &["--dir"])?;
+            let name = positionals(&rest)
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("repair-invite needs a name\n{}", usage()))?;
+            let dir =
+                PathBuf::from(take_flag(&rest, "--dir")?.unwrap_or_else(|| "civic".to_string()));
+            cmd_repair_invite(&dir, &name)
+        }
         "serve" => {
             reject_unknown(&rest, &["--dir"])?;
             let dir =
                 PathBuf::from(take_flag(&rest, "--dir")?.unwrap_or_else(|| "civic".to_string()));
             cmd_serve(&dir)
         }
+        "mesh" => cmd_mesh(&rest),
         other => Err(format!("unknown subcommand {other:?}\n{}", usage())),
     }
 }
