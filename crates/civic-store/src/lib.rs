@@ -1491,10 +1491,7 @@ impl PeerStore for MemoryStore {
         tenant: &TenantId,
         node: &NodeId,
     ) -> Result<Option<PeerDeclaration>, StoreError> {
-        Ok(self
-            .peers
-            .get(&(tenant.0.clone(), node.0.clone()))
-            .cloned())
+        Ok(self.peers.get(&(tenant.0.clone(), node.0.clone())).cloned())
     }
     fn record_peer(&mut self, peer: PeerDeclaration) -> Result<(), StoreError> {
         let k = (peer.tenant.0.clone(), peer.node.0.clone());
@@ -2834,12 +2831,7 @@ impl PeerStore for AppendLogStore {
         // agree-with-existing no-op, whose replay is likewise
         // a no-op (record_peer is agree-or-refuse). A duplicate
         // line in the log is the honest trace of a rebind.
-        delegate!(
-            self,
-            "put_peer",
-            peer,
-            self.inner.record_peer(peer.clone())
-        )
+        delegate!(self, "put_peer", peer, self.inner.record_peer(peer.clone()))
     }
     fn peers_in_tenant(&self, tenant: &TenantId) -> Result<Vec<PeerDeclaration>, StoreError> {
         self.inner.peers_in_tenant(tenant)

@@ -758,20 +758,14 @@ pub trait OpLogStore {
     /// The verdict already recorded for one op id, if any —
     /// the idempotence check. Absence means this node has
     /// never decided about that operation.
-    fn get_applied(
-        &self,
-        op_id: &str,
-    ) -> Result<Option<crate::mesh::AppliedOpRecord>, StoreError>;
+    fn get_applied(&self, op_id: &str) -> Result<Option<crate::mesh::AppliedOpRecord>, StoreError>;
     /// Record the verdict reached for a remote operation.
     /// Keyed by op id: a second record for the same op id is
     /// `AlreadyExists` — verdicts are not revised, they are
     /// superseded only by the conflict-resolution machinery
     /// acting on the conflict record, never by rewriting the
     /// registry.
-    fn record_applied(
-        &mut self,
-        record: crate::mesh::AppliedOpRecord,
-    ) -> Result<(), StoreError>;
+    fn record_applied(&mut self, record: crate::mesh::AppliedOpRecord) -> Result<(), StoreError>;
 }
 
 /// Preserved mesh conflicts (Phase 10). Conflicts are
@@ -787,10 +781,8 @@ pub trait ConflictStore {
     ) -> Result<Option<crate::mesh::ConflictRecord>, StoreError>;
     /// Which tenant, if any, holds this conflict — no record
     /// data (the `locate_*` discipline, §3).
-    fn locate_conflict(
-        &self,
-        id: &crate::mesh::ConflictId,
-    ) -> Result<Option<TenantId>, StoreError>;
+    fn locate_conflict(&self, id: &crate::mesh::ConflictId)
+        -> Result<Option<TenantId>, StoreError>;
     /// Every conflict recorded in this tenant, open and
     /// resolved. A read for projections and tests.
     fn conflicts_in_tenant(
