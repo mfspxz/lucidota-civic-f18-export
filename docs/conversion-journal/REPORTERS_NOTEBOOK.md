@@ -1013,3 +1013,39 @@ their red was this lane's in-flight files, as they said.
 On the final tree the workspace gates run green end-to-end
 by this lane: fmt clean, clippy -D warnings clean, cargo
 test --workspace 129/129.
+
+## Follow-up — hosted concurrent load (2026-11-24)
+
+Phase 12's open item 6, discharged by measurement. The
+host's throughput under concurrency was the conversion's
+last UNKNOWN of its kind; it is now a number with a
+shape. Through the shipped path — real `civic serve`
+processes, deployments provisioned by the real CLI, raw
+HTTP clients — throughput plateaus at ~143 req/s
+(≈100 executed mutations/s) at 4 clients on this box,
+and 16 clients buy nothing but latency. In 12,559
+requests there were zero errors: the single-kernel host
+degrades by queueing, never by failing. The control
+proves the address of the bottleneck: `/health`, which
+never touches the kernel lock, answers in ~2–3 ms at
+every level, while everything behind the lock queues.
+And the chain accounting closes exactly at all ten
+(level, run) pairs — executed + denied + setup = the
+exported chain — so the evidence discipline holds under
+load, not just in the slice. Journal:
+followup-hosted-load.md; receipts f8-001…f8-003;
+commit 9535db1.
+
+Interesting:
+The most expensive request in the building is the
+receipt export — the audit surface itself. It holds the
+kernel lock while serialising the whole tenant chain,
+so at ~1,000 receipts each export is ~180 KB and stalls
+every mutation behind it. The system's most honest
+feature is also its longest lock tenant; a future lane
+that wants hosted throughput will start there, and the
+denial path (which resolves principals under the same
+lock) is second in line. Both are priced in the journal,
+neither is fixed there — this lane was briefed to
+measure, and a measurement that quietly becomes a
+redesign stops being evidence.
