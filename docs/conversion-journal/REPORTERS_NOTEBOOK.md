@@ -1352,3 +1352,44 @@ including why the tracked lib.rs sidecar was restored
 rather than committed (the signature was taken over
 worktree bytes that also held follow-up 11's skin
 wiring — an attestation no commit could back).
+
+## Follow-up — invite crash-window repair: the torn invitation, completed (2026-11-24)
+
+Follow-up 2 named the state and left it undesigned: if
+the process dies between invite's `CreatePerson` and
+its config write, the person exists without a binding —
+receipted into the chain, unable to authenticate, and
+plain invite cannot help (it refuses before executing;
+the kernel would only add an `AlreadyExists` denial).
+`civic repair-invite <name>` is the design that was
+missing. It detects the tear from the deployment's own
+two records — the chain (a `PersonCreated` receipt
+naming the person) and the configuration (no binding,
+no credential) — and completes exactly invite's
+missing half: one binding + one credential through
+`Host::start`'s agree-or-refuse, verified from the log
+alone, the chain untouched because a binding is a
+deployment record, not a receipt. Every other state
+refuses and changes nothing: already bound (which is
+also what a second repair sees — idempotent),
+never created, an on-record binding that disagrees
+with the one repair would provision, and no
+deployment at all. The repaired pal's credential is a
+working identity, proven end-to-end: the test's bob
+accepts and completes real work under it, 17 chain
+events in order. Journal: followup-invite-repair.md;
+receipts f10-001…f10-003.
+
+Process note:
+The fourth documented cut of the shared-index race,
+and a lane that died: the original follow-up 10 lane's
+implementation was swept into follow-up 9's `459d3ec`
+byte-identical, and the lane then errored at its
+reporting step — no journal, no receipts, its test
+file left untracked. A completion lane audited the
+committed code against follow-up 2's named state
+(kept, unchanged), identified the worktree's
+uncommitted civic.rs diff as follow-up 17's by
+content rather than mtime, ran the gates on a clean
+export of HEAD + the test (fmt clean, clippy clean,
+172/172), and wrote this record.
