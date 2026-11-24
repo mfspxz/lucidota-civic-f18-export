@@ -42,6 +42,8 @@ id_type!(ProjectId);
 id_type!(WorkOrderId);
 id_type!(AssignmentId);
 id_type!(RoleId);
+id_type!(DependencyId);
+id_type!(MilestoneId);
 
 /// Revision of a tenant-scoped entity. Starts at 1 on creation and
 /// increments by exactly 1 per committed mutation. Every mutation

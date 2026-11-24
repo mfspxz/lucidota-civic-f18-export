@@ -9,9 +9,10 @@
 //! carries transport tenant context which must agree with it
 //! (§3: disagreement is ambiguity, and ambiguity is DENY).
 
+use crate::domain::DependencyKind;
 use crate::id::{
-    AssignmentId, MembershipId, OrganizationId, PersonId, ProjectId, Revision, TenantId,
-    WorkOrderId,
+    AssignmentId, DependencyId, MembershipId, MilestoneId, OrganizationId, PersonId, ProjectId,
+    Revision, TenantId, WorkOrderId,
 };
 use crate::tenant::TenantConfiguration;
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,15 @@ pub enum Command {
         assignment: AssignmentId,
         expected_revision: Revision,
     },
+    DeclineAssignment {
+        tenant: TenantId,
+        assignment: AssignmentId,
+        expected_revision: Revision,
+        /// Why the assignee declines. Required and non-empty: a
+        /// decline without a reason is not evidence (§34's chain
+        /// is inspectable; "no" alone explains nothing).
+        reason: String,
+    },
     CompleteWorkOrder {
         tenant: TenantId,
         work_order: WorkOrderId,
@@ -77,6 +87,37 @@ pub enum Command {
     VerifyWorkOrder {
         tenant: TenantId,
         work_order: WorkOrderId,
+        expected_revision: Revision,
+    },
+    RejectAssignment {
+        tenant: TenantId,
+        assignment: AssignmentId,
+        expected_revision: Revision,
+        /// Why the verifier rejects the completed work. Required
+        /// and non-empty, for the same reason as a decline.
+        reason: String,
+    },
+    AddDependency {
+        tenant: TenantId,
+        dependency: DependencyId,
+        from: WorkOrderId,
+        to: WorkOrderId,
+        kind: DependencyKind,
+    },
+    RemoveDependency {
+        tenant: TenantId,
+        dependency: DependencyId,
+        expected_revision: Revision,
+    },
+    CreateMilestone {
+        tenant: TenantId,
+        milestone: MilestoneId,
+        project: ProjectId,
+        name: String,
+    },
+    AchieveMilestone {
+        tenant: TenantId,
+        milestone: MilestoneId,
         expected_revision: Revision,
     },
 }
@@ -103,8 +144,14 @@ pub const KNOWN_ACTIONS: &[(&str, &str)] = &[
     ("workorder.create", "WorkOrder"),
     ("workorder.assign", "WorkOrder"),
     ("assignment.accept", "Assignment"),
+    ("assignment.decline", "Assignment"),
     ("workorder.complete", "WorkOrder"),
     ("workorder.verify", "WorkOrder"),
+    ("assignment.reject", "Assignment"),
+    ("dependency.create", "Dependency"),
+    ("dependency.remove", "Dependency"),
+    ("milestone.create", "Milestone"),
+    ("milestone.achieve", "Milestone"),
 ];
 
 pub fn object_type_for_action(action: &str) -> Option<&'static str> {
@@ -126,8 +173,14 @@ impl Command {
             | Command::CreateWorkOrder { tenant, .. }
             | Command::AssignWorkOrder { tenant, .. }
             | Command::AcceptAssignment { tenant, .. }
+            | Command::DeclineAssignment { tenant, .. }
             | Command::CompleteWorkOrder { tenant, .. }
-            | Command::VerifyWorkOrder { tenant, .. } => tenant,
+            | Command::VerifyWorkOrder { tenant, .. }
+            | Command::RejectAssignment { tenant, .. }
+            | Command::AddDependency { tenant, .. }
+            | Command::RemoveDependency { tenant, .. }
+            | Command::CreateMilestone { tenant, .. }
+            | Command::AchieveMilestone { tenant, .. } => tenant,
         }
     }
 
@@ -143,8 +196,14 @@ impl Command {
             Command::CreateWorkOrder { .. } => ("workorder.create", "WorkOrder"),
             Command::AssignWorkOrder { .. } => ("workorder.assign", "WorkOrder"),
             Command::AcceptAssignment { .. } => ("assignment.accept", "Assignment"),
+            Command::DeclineAssignment { .. } => ("assignment.decline", "Assignment"),
             Command::CompleteWorkOrder { .. } => ("workorder.complete", "WorkOrder"),
             Command::VerifyWorkOrder { .. } => ("workorder.verify", "WorkOrder"),
+            Command::RejectAssignment { .. } => ("assignment.reject", "Assignment"),
+            Command::AddDependency { .. } => ("dependency.create", "Dependency"),
+            Command::RemoveDependency { .. } => ("dependency.remove", "Dependency"),
+            Command::CreateMilestone { .. } => ("milestone.create", "Milestone"),
+            Command::AchieveMilestone { .. } => ("milestone.achieve", "Milestone"),
         };
         RequiredCapability {
             action,
@@ -293,6 +352,61 @@ impl Command {
             } => {
                 non_empty("tenant id", tenant.as_str())?;
                 non_empty("work order id", work_order.as_str())?;
+            }
+            Command::DeclineAssignment {
+                tenant,
+                assignment,
+                reason,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("assignment id", assignment.as_str())?;
+                non_empty("decline reason", reason)?;
+            }
+            Command::RejectAssignment {
+                tenant,
+                assignment,
+                reason,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("assignment id", assignment.as_str())?;
+                non_empty("reject reason", reason)?;
+            }
+            Command::AddDependency {
+                tenant,
+                dependency,
+                from,
+                to,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("dependency id", dependency.as_str())?;
+                non_empty("dependency from id", from.as_str())?;
+                non_empty("dependency to id", to.as_str())?;
+            }
+            Command::RemoveDependency {
+                tenant, dependency, ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("dependency id", dependency.as_str())?;
+            }
+            Command::CreateMilestone {
+                tenant,
+                milestone,
+                project,
+                name,
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("milestone id", milestone.as_str())?;
+                non_empty("project id", project.as_str())?;
+                non_empty("milestone name", name)?;
+            }
+            Command::AchieveMilestone {
+                tenant, milestone, ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("milestone id", milestone.as_str())?;
             }
         }
         Ok(())

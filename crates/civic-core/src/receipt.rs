@@ -36,6 +36,18 @@ pub enum ReceiptEvent {
     AssignmentAccepted,
     WorkOrderCompleted,
     WorkOrderVerified,
+    /// Phase 2: the assignee declined an offered assignment.
+    AssignmentDeclined,
+    /// Phase 2: a verifier rejected a completed assignment.
+    AssignmentRejected,
+    /// Phase 2: a dependency edge was added between work orders.
+    DependencyAdded,
+    /// Phase 2: a dependency edge was removed.
+    DependencyRemoved,
+    /// Phase 2: a milestone was created on a project.
+    MilestoneCreated,
+    /// Phase 2: a milestone was achieved.
+    MilestoneAchieved,
     /// An authorized-context command was denied. Carries the reason
     /// in the receipt's `detail`.
     AuthorizationDenied,
@@ -179,4 +191,69 @@ pub fn verify_chain(receipts: &[Receipt]) -> Result<u64, String> {
         prev = r.id.clone();
     }
     Ok(receipts.len() as u64)
+}
+
+/// Standalone chain verification over serialised receipts: one
+/// receipt as JSON per line, as an export file or an append-log
+/// receipt stream would carry them. Needs no store and no kernel —
+/// this is the verifier an auditor runs against an exported chain
+/// (Phase 2 receipt hardening). Any parse failure, sequence break,
+/// prev break, or content-id mismatch fails the whole input:
+/// integrity is a property of the chain, not of a sample.
+pub fn verify_chain_jsonl(input: &str) -> Result<u64, String> {
+    let mut receipts = Vec::new();
+    for (n, line) in input.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let receipt: Receipt = serde_json::from_str(line)
+            .map_err(|e| format!("line {}: not a receipt: {e}", n + 1))?;
+        receipts.push(receipt);
+    }
+    verify_chain(&receipts)
+}
+
+/// Verify a per-tenant export against the full chain it was drawn
+/// from. An export is honest iff: every exported receipt appears
+/// in the chain at its own `seq` with an identical content id, the
+/// export preserves chain order, and every receipt in the export
+/// belongs to the named tenant. The full chain itself is verified
+/// first — an export from a broken chain proves nothing.
+pub fn verify_tenant_export(
+    chain: &[Receipt],
+    export: &[Receipt],
+    tenant: &TenantId,
+) -> Result<u64, String> {
+    verify_chain(chain)?;
+    let mut last_seq: Option<u64> = None;
+    for r in export {
+        if &r.tenant != tenant {
+            return Err(format!(
+                "export receipt {}: tenant {} is not the export tenant {tenant}",
+                r.seq, r.tenant
+            ));
+        }
+        if let Some(prev_seq) = last_seq {
+            if r.seq <= prev_seq {
+                return Err(format!("export receipt {}: out of chain order", r.seq));
+            }
+        }
+        last_seq = Some(r.seq);
+        match chain.get(r.seq as usize) {
+            Some(c) if c.id == r.id && c == r => {}
+            Some(_) => {
+                return Err(format!(
+                    "export receipt {}: does not match the chain at its seq",
+                    r.seq
+                ))
+            }
+            None => {
+                return Err(format!(
+                    "export receipt {}: beyond the end of the chain",
+                    r.seq
+                ))
+            }
+        }
+    }
+    Ok(export.len() as u64)
 }

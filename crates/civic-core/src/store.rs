@@ -13,10 +13,10 @@
 //! ordinary not-found without leaking cross-tenant content.
 
 use crate::capability::{CapabilityGrant, Membership, Role};
-use crate::domain::{Assignment, Organization, Project, WorkOrder};
+use crate::domain::{Assignment, Dependency, Milestone, Organization, Project, WorkOrder};
 use crate::id::{
-    AssignmentId, MembershipId, OrganizationId, PersonId, ProjectId, Revision, RoleId, TenantId,
-    WorkOrderId,
+    AssignmentId, DependencyId, MembershipId, MilestoneId, OrganizationId, PersonId, ProjectId,
+    Revision, RoleId, TenantId, WorkOrderId,
 };
 use crate::identity::{IdentityBinding, Person};
 use crate::receipt::Receipt;
@@ -169,10 +169,61 @@ pub trait AssignmentStore {
         id: &AssignmentId,
     ) -> Result<Option<Assignment>, StoreError>;
     fn locate_assignment(&self, id: &AssignmentId) -> Result<Option<TenantId>, StoreError>;
+    /// Every assignment ever made for one work order in this
+    /// tenant, in no promised order. The kernel reads this to find
+    /// the live/completed assignment a verify or reject acts on —
+    /// history included, because a declined or rejected assignment
+    /// is still part of the work order's record.
+    fn assignments_for_work_order(
+        &self,
+        tenant: &TenantId,
+        work_order: &WorkOrderId,
+    ) -> Result<Vec<Assignment>, StoreError>;
     fn commit_assignment(
         &mut self,
         expected: Option<Revision>,
         assignment: Assignment,
+    ) -> Result<(), StoreError>;
+}
+
+pub trait DependencyStore {
+    fn get_dependency(
+        &self,
+        tenant: &TenantId,
+        id: &DependencyId,
+    ) -> Result<Option<Dependency>, StoreError>;
+    fn locate_dependency(&self, id: &DependencyId) -> Result<Option<TenantId>, StoreError>;
+    /// Every dependency edge in the tenant. The kernel reads the
+    /// whole graph to refuse cycles and to gate completion: both
+    /// are graph properties, not single-edge lookups.
+    fn dependencies_in_tenant(&self, tenant: &TenantId) -> Result<Vec<Dependency>, StoreError>;
+    fn commit_dependency(
+        &mut self,
+        expected: Option<Revision>,
+        dependency: Dependency,
+    ) -> Result<(), StoreError>;
+    /// Remove an edge. Removal is a commit like any other: the
+    /// caller names the expected revision it read, so a removal
+    /// racing an edit conflicts instead of silently winning.
+    fn remove_dependency(
+        &mut self,
+        tenant: &TenantId,
+        id: &DependencyId,
+        expected: Revision,
+    ) -> Result<(), StoreError>;
+}
+
+pub trait MilestoneStore {
+    fn get_milestone(
+        &self,
+        tenant: &TenantId,
+        id: &MilestoneId,
+    ) -> Result<Option<Milestone>, StoreError>;
+    fn locate_milestone(&self, id: &MilestoneId) -> Result<Option<TenantId>, StoreError>;
+    fn commit_milestone(
+        &mut self,
+        expected: Option<Revision>,
+        milestone: Milestone,
     ) -> Result<(), StoreError>;
 }
 
@@ -195,6 +246,8 @@ pub trait Repository:
     + ProjectStore
     + WorkOrderStore
     + AssignmentStore
+    + DependencyStore
+    + MilestoneStore
     + ReceiptStore
 {
 }

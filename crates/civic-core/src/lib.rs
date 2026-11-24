@@ -24,15 +24,20 @@ pub use capability::{
     SubjectScope,
 };
 pub use command::{Command, Request};
-pub use domain::{Assignment, AssignmentState, Organization, Project, WorkOrder, WorkOrderState};
+pub use domain::{
+    Assignment, AssignmentState, Dependency, DependencyKind, Milestone, MilestoneState,
+    Organization, Project, WorkOrder, WorkOrderState,
+};
 pub use id::{
-    AssignmentId, MembershipId, OrganizationId, PersonId, ProjectId, Revision, RoleId, TenantId,
-    WorkOrderId,
+    AssignmentId, DependencyId, MembershipId, MilestoneId, OrganizationId, PersonId, ProjectId,
+    Revision, RoleId, TenantId, WorkOrderId,
 };
 pub use identity::{AuthenticatedPrincipal, IdentityAssurance, IdentityBinding, Person};
 pub use kernel::{BindError, Kernel};
 pub use policy::TenantPolicy;
-pub use receipt::{verify_chain, Receipt, ReceiptDraft, ReceiptEvent};
+pub use receipt::{
+    verify_chain, verify_chain_jsonl, verify_tenant_export, Receipt, ReceiptDraft, ReceiptEvent,
+};
 pub use store::Repository;
 pub use tenant::{RoleDefinition, Tenant, TenantBoundary, TenantConfiguration, TenantContext};
 pub use verdict::{
