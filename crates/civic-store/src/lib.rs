@@ -17,17 +17,23 @@ use civic_core::capability::{CapabilityGrant, Membership, Role};
 use civic_core::domain::{Assignment, Dependency, Milestone, Organization, Project, WorkOrder};
 use civic_core::events::{Event, Place, Reservation, Schedule, ScheduleOccurrence};
 use civic_core::id::{
-    AssignmentId, DependencyId, EventId, MembershipId, MilestoneId, OccurrenceId, OrganizationId,
-    PersonId, PlaceId, ProjectId, ReservationId, Revision, RoleId, ScheduleId, TenantId,
-    WorkOrderId,
+    AssignmentId, DependencyId, EventId, InventoryObservationId, MembershipId, MilestoneId,
+    OccurrenceId, OrganizationId, PersonId, PlaceId, ProjectId, ReservationId,
+    ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId, Revision, RoleId,
+    ScheduleId, TenantId, WorkOrderId,
 };
 use civic_core::identity::{IdentityBinding, Person};
 use civic_core::receipt::Receipt;
+use civic_core::resources::{
+    InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
+};
 use civic_core::store::{
     AssignmentStore, DependencyStore, EventStore, GrantStore, IdentityBindingStore,
-    MembershipStore, MilestoneStore, OccurrenceStore, OrganizationStore, PersonStore, PlaceStore,
-    ProjectStore, ReceiptStore, Repository, ReservationStore, RoleStore, ScheduleStore,
-    StoreCapabilities, StoreError, TenantStore, WorkOrderStore,
+    InventoryObservationStore, MembershipStore, MilestoneStore, OccurrenceStore,
+    OrganizationStore, PersonStore, PlaceStore, ProjectStore, ReceiptStore, Repository,
+    ReservationStore, ResourceCommitmentStore, ResourceNeedStore, ResourceOfferStore,
+    ResourceStore, RoleStore, ScheduleStore, StoreCapabilities, StoreError, TenantStore,
+    WorkOrderStore,
 };
 use civic_core::tenant::Tenant;
 use sha2::{Digest, Sha256};
@@ -84,6 +90,11 @@ pub struct MemoryStore {
     schedules: BTreeMap<Key, Schedule>,
     occurrences: BTreeMap<Key, ScheduleOccurrence>,
     reservations: BTreeMap<Key, Reservation>,
+    resources: BTreeMap<Key, Resource>,
+    needs: BTreeMap<Key, ResourceNeed>,
+    offers: BTreeMap<Key, ResourceOffer>,
+    commitments: BTreeMap<Key, ResourceCommitment>,
+    observations: BTreeMap<Key, InventoryObservation>,
     receipts: Vec<Receipt>,
     advertised: Option<StoreCapabilities>,
 }
@@ -128,6 +139,11 @@ impl MemoryStore {
             "schedules": self.schedules.values().collect::<Vec<_>>(),
             "occurrences": self.occurrences.values().collect::<Vec<_>>(),
             "reservations": self.reservations.values().collect::<Vec<_>>(),
+            "resources": self.resources.values().collect::<Vec<_>>(),
+            "needs": self.needs.values().collect::<Vec<_>>(),
+            "offers": self.offers.values().collect::<Vec<_>>(),
+            "commitments": self.commitments.values().collect::<Vec<_>>(),
+            "observations": self.observations.values().collect::<Vec<_>>(),
             "receipts": self.receipts,
         });
         hex::encode(Sha256::digest(
@@ -681,6 +697,219 @@ impl ReservationStore for MemoryStore {
     }
 }
 
+impl ResourceStore for MemoryStore {
+    fn get_resource(
+        &self,
+        tenant: &TenantId,
+        id: &ResourceId,
+    ) -> Result<Option<Resource>, StoreError> {
+        Ok(self.resources.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_resource(&self, id: &ResourceId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .resources
+            .values()
+            .find(|r| r.id == *id)
+            .map(|r| r.tenant.clone()))
+    }
+    fn commit_resource(
+        &mut self,
+        expected: Option<Revision>,
+        resource: Resource,
+    ) -> Result<(), StoreError> {
+        let k = key(&resource.tenant, resource.id.as_str());
+        check_commit(
+            self.resources.get(&k).map(|r| r.revision),
+            expected,
+            "resource",
+        )?;
+        self.resources.insert(k, resource);
+        Ok(())
+    }
+}
+
+impl ResourceNeedStore for MemoryStore {
+    fn get_need(
+        &self,
+        tenant: &TenantId,
+        id: &ResourceNeedId,
+    ) -> Result<Option<ResourceNeed>, StoreError> {
+        Ok(self.needs.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_need(&self, id: &ResourceNeedId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .needs
+            .values()
+            .find(|n| n.id == *id)
+            .map(|n| n.tenant.clone()))
+    }
+    fn needs_for_resource(
+        &self,
+        tenant: &TenantId,
+        resource: &ResourceId,
+    ) -> Result<Vec<ResourceNeed>, StoreError> {
+        Ok(self
+            .needs
+            .values()
+            .filter(|n| n.tenant == *tenant && n.resource == *resource)
+            .cloned()
+            .collect())
+    }
+    fn commit_need(
+        &mut self,
+        expected: Option<Revision>,
+        need: ResourceNeed,
+    ) -> Result<(), StoreError> {
+        let k = key(&need.tenant, need.id.as_str());
+        check_commit(self.needs.get(&k).map(|n| n.revision), expected, "need")?;
+        self.needs.insert(k, need);
+        Ok(())
+    }
+}
+
+impl ResourceOfferStore for MemoryStore {
+    fn get_offer(
+        &self,
+        tenant: &TenantId,
+        id: &ResourceOfferId,
+    ) -> Result<Option<ResourceOffer>, StoreError> {
+        Ok(self.offers.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_offer(&self, id: &ResourceOfferId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .offers
+            .values()
+            .find(|o| o.id == *id)
+            .map(|o| o.tenant.clone()))
+    }
+    fn offers_for_resource(
+        &self,
+        tenant: &TenantId,
+        resource: &ResourceId,
+    ) -> Result<Vec<ResourceOffer>, StoreError> {
+        Ok(self
+            .offers
+            .values()
+            .filter(|o| o.tenant == *tenant && o.resource == *resource)
+            .cloned()
+            .collect())
+    }
+    fn commit_offer(
+        &mut self,
+        expected: Option<Revision>,
+        offer: ResourceOffer,
+    ) -> Result<(), StoreError> {
+        let k = key(&offer.tenant, offer.id.as_str());
+        check_commit(self.offers.get(&k).map(|o| o.revision), expected, "offer")?;
+        self.offers.insert(k, offer);
+        Ok(())
+    }
+}
+
+impl ResourceCommitmentStore for MemoryStore {
+    fn get_commitment(
+        &self,
+        tenant: &TenantId,
+        id: &ResourceCommitmentId,
+    ) -> Result<Option<ResourceCommitment>, StoreError> {
+        Ok(self.commitments.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_commitment(
+        &self,
+        id: &ResourceCommitmentId,
+    ) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .commitments
+            .values()
+            .find(|c| c.id == *id)
+            .map(|c| c.tenant.clone()))
+    }
+    fn commitments_for_offer(
+        &self,
+        tenant: &TenantId,
+        offer: &ResourceOfferId,
+    ) -> Result<Vec<ResourceCommitment>, StoreError> {
+        Ok(self
+            .commitments
+            .values()
+            .filter(|c| c.tenant == *tenant && c.offer == *offer)
+            .cloned()
+            .collect())
+    }
+    fn commitments_for_need(
+        &self,
+        tenant: &TenantId,
+        need: &ResourceNeedId,
+    ) -> Result<Vec<ResourceCommitment>, StoreError> {
+        Ok(self
+            .commitments
+            .values()
+            .filter(|c| c.tenant == *tenant && c.need.as_ref() == Some(need))
+            .cloned()
+            .collect())
+    }
+    fn commit_commitment(
+        &mut self,
+        expected: Option<Revision>,
+        commitment: ResourceCommitment,
+    ) -> Result<(), StoreError> {
+        let k = key(&commitment.tenant, commitment.id.as_str());
+        check_commit(
+            self.commitments.get(&k).map(|c| c.revision),
+            expected,
+            "commitment",
+        )?;
+        self.commitments.insert(k, commitment);
+        Ok(())
+    }
+}
+
+impl InventoryObservationStore for MemoryStore {
+    fn get_observation(
+        &self,
+        tenant: &TenantId,
+        id: &InventoryObservationId,
+    ) -> Result<Option<InventoryObservation>, StoreError> {
+        Ok(self.observations.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_observation(
+        &self,
+        id: &InventoryObservationId,
+    ) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .observations
+            .values()
+            .find(|o| o.id == *id)
+            .map(|o| o.tenant.clone()))
+    }
+    fn observations_for_resource(
+        &self,
+        tenant: &TenantId,
+        resource: &ResourceId,
+    ) -> Result<Vec<InventoryObservation>, StoreError> {
+        Ok(self
+            .observations
+            .values()
+            .filter(|o| o.tenant == *tenant && o.resource == *resource)
+            .cloned()
+            .collect())
+    }
+    fn commit_observation(
+        &mut self,
+        expected: Option<Revision>,
+        observation: InventoryObservation,
+    ) -> Result<(), StoreError> {
+        let k = key(&observation.tenant, observation.id.as_str());
+        check_commit(
+            self.observations.get(&k).map(|o| o.revision),
+            expected,
+            "observation",
+        )?;
+        self.observations.insert(k, observation);
+        Ok(())
+    }
+}
+
 impl ReceiptStore for MemoryStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
         Ok(self.receipts.clone())
@@ -847,6 +1076,26 @@ fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
         "put_reservation" => {
             let r: Reservation = entity_from(entity)?;
             inner.commit_reservation(expected_for(r.revision), r)
+        }
+        "put_resource" => {
+            let r: Resource = entity_from(entity)?;
+            inner.commit_resource(expected_for(r.revision), r)
+        }
+        "put_need" => {
+            let n: ResourceNeed = entity_from(entity)?;
+            inner.commit_need(expected_for(n.revision), n)
+        }
+        "put_offer" => {
+            let o: ResourceOffer = entity_from(entity)?;
+            inner.commit_offer(expected_for(o.revision), o)
+        }
+        "put_commitment" => {
+            let c: ResourceCommitment = entity_from(entity)?;
+            inner.commit_commitment(expected_for(c.revision), c)
+        }
+        "put_observation" => {
+            let o: InventoryObservation = entity_from(entity)?;
+            inner.commit_observation(expected_for(o.revision), o)
         }
         "append_receipt" => {
             let r: Receipt = entity_from(entity)?;
@@ -1305,6 +1554,172 @@ impl ReservationStore for AppendLogStore {
             "put_reservation",
             reservation,
             self.inner.commit_reservation(expected, reservation.clone())
+        )
+    }
+}
+
+impl ResourceStore for AppendLogStore {
+    fn get_resource(
+        &self,
+        tenant: &TenantId,
+        id: &ResourceId,
+    ) -> Result<Option<Resource>, StoreError> {
+        self.inner.get_resource(tenant, id)
+    }
+    fn locate_resource(&self, id: &ResourceId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_resource(id)
+    }
+    fn commit_resource(
+        &mut self,
+        expected: Option<Revision>,
+        resource: Resource,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_resource",
+            resource,
+            self.inner.commit_resource(expected, resource.clone())
+        )
+    }
+}
+
+impl ResourceNeedStore for AppendLogStore {
+    fn get_need(
+        &self,
+        tenant: &TenantId,
+        id: &ResourceNeedId,
+    ) -> Result<Option<ResourceNeed>, StoreError> {
+        self.inner.get_need(tenant, id)
+    }
+    fn locate_need(&self, id: &ResourceNeedId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_need(id)
+    }
+    fn needs_for_resource(
+        &self,
+        tenant: &TenantId,
+        resource: &ResourceId,
+    ) -> Result<Vec<ResourceNeed>, StoreError> {
+        self.inner.needs_for_resource(tenant, resource)
+    }
+    fn commit_need(
+        &mut self,
+        expected: Option<Revision>,
+        need: ResourceNeed,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_need",
+            need,
+            self.inner.commit_need(expected, need.clone())
+        )
+    }
+}
+
+impl ResourceOfferStore for AppendLogStore {
+    fn get_offer(
+        &self,
+        tenant: &TenantId,
+        id: &ResourceOfferId,
+    ) -> Result<Option<ResourceOffer>, StoreError> {
+        self.inner.get_offer(tenant, id)
+    }
+    fn locate_offer(&self, id: &ResourceOfferId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_offer(id)
+    }
+    fn offers_for_resource(
+        &self,
+        tenant: &TenantId,
+        resource: &ResourceId,
+    ) -> Result<Vec<ResourceOffer>, StoreError> {
+        self.inner.offers_for_resource(tenant, resource)
+    }
+    fn commit_offer(
+        &mut self,
+        expected: Option<Revision>,
+        offer: ResourceOffer,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_offer",
+            offer,
+            self.inner.commit_offer(expected, offer.clone())
+        )
+    }
+}
+
+impl ResourceCommitmentStore for AppendLogStore {
+    fn get_commitment(
+        &self,
+        tenant: &TenantId,
+        id: &ResourceCommitmentId,
+    ) -> Result<Option<ResourceCommitment>, StoreError> {
+        self.inner.get_commitment(tenant, id)
+    }
+    fn locate_commitment(
+        &self,
+        id: &ResourceCommitmentId,
+    ) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_commitment(id)
+    }
+    fn commitments_for_offer(
+        &self,
+        tenant: &TenantId,
+        offer: &ResourceOfferId,
+    ) -> Result<Vec<ResourceCommitment>, StoreError> {
+        self.inner.commitments_for_offer(tenant, offer)
+    }
+    fn commitments_for_need(
+        &self,
+        tenant: &TenantId,
+        need: &ResourceNeedId,
+    ) -> Result<Vec<ResourceCommitment>, StoreError> {
+        self.inner.commitments_for_need(tenant, need)
+    }
+    fn commit_commitment(
+        &mut self,
+        expected: Option<Revision>,
+        commitment: ResourceCommitment,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_commitment",
+            commitment,
+            self.inner.commit_commitment(expected, commitment.clone())
+        )
+    }
+}
+
+impl InventoryObservationStore for AppendLogStore {
+    fn get_observation(
+        &self,
+        tenant: &TenantId,
+        id: &InventoryObservationId,
+    ) -> Result<Option<InventoryObservation>, StoreError> {
+        self.inner.get_observation(tenant, id)
+    }
+    fn locate_observation(
+        &self,
+        id: &InventoryObservationId,
+    ) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_observation(id)
+    }
+    fn observations_for_resource(
+        &self,
+        tenant: &TenantId,
+        resource: &ResourceId,
+    ) -> Result<Vec<InventoryObservation>, StoreError> {
+        self.inner.observations_for_resource(tenant, resource)
+    }
+    fn commit_observation(
+        &mut self,
+        expected: Option<Revision>,
+        observation: InventoryObservation,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_observation",
+            observation,
+            self.inner.commit_observation(expected, observation.clone())
         )
     }
 }
