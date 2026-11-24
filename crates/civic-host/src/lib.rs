@@ -57,7 +57,17 @@
 //! wraps, never wider — and the export itself snapshots the
 //! chain under the lock and serialises outside it, so the
 //! lock's longest tenant no longer holds every mutation
-//! waiting while a whole chain renders to JSON.
+//! waiting while a whole chain renders to JSON. The export
+//! also has a paginated form (follow-up 18): any query
+//! string (`?after=<seq>&limit=<n>`) answers one bounded
+//! page — at most `MAX_PAGE_LIMIT` receipts, cloned under
+//! the lock by a store read that copies nothing more —
+//! together with the export stream's head as of that
+//! page's snapshot, so a reader can walk a chain of any
+//! length in bounded responses and check the reassembled
+//! stream against the head (the HR-2a completeness shape,
+//! carried by the walk itself). The bare route is
+//! unchanged, byte for byte.
 //!
 //! Organelle tools (follow-up 4) are the same shape, one
 //! boundary further out. A deployment started with
@@ -514,7 +524,7 @@ impl<S: Repository + Send + 'static> Host<S> {
 
         match route {
             ["commands"] => self.handle_commands(path_tenant, req, now),
-            ["receipts"] => self.handle_receipts(path_tenant, req),
+            ["receipts"] => self.handle_receipts(path_tenant, req, query),
             ["skin"] => self.handle_skin(path_tenant, req),
             ["content", document] => self.handle_content(path_tenant, document, req),
             ["tools", codon, op] => self.handle_tool(path_tenant, codon, op, req, now),
@@ -568,13 +578,59 @@ impl<S: Repository + Send + 'static> Host<S> {
         outcome_response(outcome)
     }
 
-    fn handle_receipts(&self, path_tenant: Option<&str>, req: &HttpRequest) -> HttpResponse {
+    /// The receipts export: `GET /t/{tenant}/receipts`, in
+    /// two forms. The bare route is the whole export stream
+    /// (the tenant's subsequence of the chain) as one JSON
+    /// array — the form every existing reader speaks, byte
+    /// for byte what it has always been. Any query string
+    /// selects the paginated form (follow-up 18):
+    /// `?after=<seq>&limit=<n>` (either parameter, or both)
+    /// answers one bounded page as a JSON object —
+    /// `{ receipts, next_after, head }` — where `head` is
+    /// the export stream's head (count, last chain position,
+    /// last content id) as of the page's snapshot, the
+    /// HR-2a expectation a reassembled walk is checked
+    /// against, and `next_after` is the cursor the next
+    /// page request carries. The page is one bounded store
+    /// read under the lock (at most `limit` receipts are
+    /// cloned, however long the chain grows) and the body
+    /// renders after the guard drops, as the whole export's
+    /// does (follow-up 12). A cursor at or past the head is
+    /// an empty page carrying the current head, not an
+    /// error: a walker learns it is done from the head.
+    fn handle_receipts(
+        &self,
+        path_tenant: Option<&str>,
+        req: &HttpRequest,
+        query: &str,
+    ) -> HttpResponse {
         if req.method != "GET" {
             return HttpResponse::json(405, &serde_json::json!({ "error": "method not allowed" }));
         }
         let tenant = match self.select_tenant(path_tenant, req) {
             Ok(t) => t,
             Err(reason) => return outcome_response(ExecutionOutcome::Denied(reason)),
+        };
+        // The page request is parsed before the principal is
+        // resolved, in the mesh export's order: a malformed
+        // cursor is a SchemaInvalid whatever credential the
+        // request carries. Parsing is strict — an unknown
+        // key, a repeated key, or an unparseable value is an
+        // error, never a guess — because this surface is
+        // evidence: a reader who mistyped a parameter must
+        // not be silently handed a different export than the
+        // one they asked for.
+        let page_request = if query.is_empty() {
+            None
+        } else {
+            match parse_page_query(query) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    return outcome_response(ExecutionOutcome::Denied(DenyReason::SchemaInvalid(
+                        format!("receipts export query is not a valid page request: {e}"),
+                    )))
+                }
+            }
         };
         // Transport gate, stricter than the kernel method it
         // wraps: a tenant's receipt chain is that tenant's
@@ -592,6 +648,40 @@ impl<S: Repository + Send + 'static> Host<S> {
             return outcome_response(ExecutionOutcome::Denied(
                 DenyReason::PrincipalBoundElsewhere,
             ));
+        }
+        if let Some((after, limit)) = page_request {
+            // One bounded snapshot under the lock: the
+            // kernel's page read clones at most `limit`
+            // receipts and counts the stream's head in the
+            // same pass, so the lock is held for a page's
+            // worth of copying however long the chain
+            // grows — the whole export's remaining cost
+            // (follow-up 12's finding) is the one this form
+            // removes. The body renders after the guard
+            // drops, as the whole export's does.
+            let page = {
+                let kernel = self.kernel.lock().expect("kernel lock");
+                match kernel.export_receipts_page(&tenant, after, limit) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return HttpResponse::json(
+                            503,
+                            &serde_json::json!({
+                                "error": format!("receipt export unavailable: {e:?}")
+                            }),
+                        )
+                    }
+                }
+            };
+            let next_after = page.receipts.last().map(|r| r.seq).or(after);
+            return HttpResponse::json(
+                200,
+                &serde_json::json!({
+                    "receipts": page.receipts,
+                    "next_after": next_after,
+                    "head": page.head,
+                }),
+            );
         }
         // Snapshot under the lock, serialise outside it
         // (follow-up 12). The export was the lock's longest
@@ -1099,6 +1189,61 @@ fn outcome_response(outcome: ExecutionOutcome) -> HttpResponse {
         status,
         &serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null),
     )
+}
+
+/// The largest page the receipts export serves in one
+/// response (follow-up 18): the documented clamp every
+/// `limit` is held to. A page is bounded evidence — at the
+/// receipt sizes follow-up 8 measured, 500 receipts render
+/// well under the whole exports it priced — and a reader
+/// who wants the whole stream walks cursors, so the bound
+/// costs nobody a receipt: it costs them requests, which
+/// are cheap, instead of lock time, which follow-up 8
+/// showed is not.
+pub const MAX_PAGE_LIMIT: usize = 500;
+
+/// Parse the receipts export's page query: `after=<seq>`
+/// and `limit=<n>`, either or both, each at most once.
+/// Strict, and stricter than the mesh export's cursor
+/// parsing beside it: an unknown key, a repeated key, or a
+/// value that does not parse is an error the handler
+/// renders as SchemaInvalid — an evidence surface does not
+/// guess what a reader meant, and a mistyped parameter
+/// must not silently widen or narrow the export. The
+/// limit is clamped to `[1, MAX_PAGE_LIMIT]` here, so the
+/// handler and the kernel only ever see the bounded
+/// value; `after` is returned as the cursor (`None` pages
+/// from the stream's first receipt).
+fn parse_page_query(query: &str) -> Result<(Option<u64>, usize), String> {
+    let mut after: Option<u64> = None;
+    let mut limit: Option<usize> = None;
+    for pair in query.split('&') {
+        if let Some(value) = pair.strip_prefix("after=") {
+            if after.is_some() {
+                return Err("after is given twice".to_string());
+            }
+            after = Some(
+                value
+                    .parse::<u64>()
+                    .map_err(|_| format!("after={value} is not a chain position"))?,
+            );
+        } else if let Some(value) = pair.strip_prefix("limit=") {
+            if limit.is_some() {
+                return Err("limit is given twice".to_string());
+            }
+            limit = Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| format!("limit={value} is not a page size"))?,
+            );
+        } else {
+            return Err(format!("unknown parameter {pair:?}"));
+        }
+    }
+    Ok((
+        after,
+        limit.unwrap_or(MAX_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT),
+    ))
 }
 
 /// The mesh export's `after` cursor from a query string:

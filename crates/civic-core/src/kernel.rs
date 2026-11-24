@@ -51,7 +51,7 @@ use crate::messaging::{
     SuppressionDecision, SuppressionReason,
 };
 use crate::policy::PolicyOutcome;
-use crate::receipt::{ChainHead, Receipt, ReceiptDraft, ReceiptEvent};
+use crate::receipt::{ChainHead, Receipt, ReceiptDraft, ReceiptEvent, ReceiptPage};
 use crate::resources::{
     CommitmentState, InventoryObservation, Resource, ResourceCommitment, ResourceNeed,
     ResourceOffer,
@@ -274,6 +274,31 @@ impl<S: Repository> Kernel<S> {
             .into_iter()
             .filter(|r| &r.tenant == tenant)
             .collect())
+    }
+
+    /// One bounded page of a tenant's export stream, with
+    /// the stream's head as of the same read. The paginated
+    /// form of `export_receipts`: the same subsequence, in
+    /// the same order, at most `limit` receipts per answer —
+    /// and the store read behind it clones at most `limit`
+    /// receipts, so a reader of a long chain never asks the
+    /// store (or a host holding this kernel's lock) to copy
+    /// the whole stream for one response. `after_seq` is
+    /// the cursor: the global chain position to page after,
+    /// `None` for the stream's start. A cursor at or past
+    /// the stream's last receipt is an empty page carrying
+    /// the current head, not an error — a walker learns it
+    /// is done from the head, not from a failure. Page and
+    /// head come from one store call, so they describe one
+    /// moment even while commands append. A read: appends
+    /// nothing.
+    pub fn export_receipts_page(
+        &self,
+        tenant: &TenantId,
+        after_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<ReceiptPage, StoreError> {
+        self.store.receipts_page(tenant, after_seq, limit)
     }
 
     /// Resolve the tenant + principal preconditions shared by

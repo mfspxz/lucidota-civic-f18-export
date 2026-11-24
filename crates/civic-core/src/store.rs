@@ -27,7 +27,7 @@ use crate::id::{
 };
 use crate::identity::{IdentityBinding, Person};
 use crate::messaging::{Message, NotificationChannel, NotificationPreference, OutboxEntry};
-use crate::receipt::Receipt;
+use crate::receipt::{Receipt, ReceiptPage};
 use crate::relationships::RelationshipDeclaration;
 use crate::resources::{
     InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
@@ -712,6 +712,26 @@ pub trait SyncStore {
 
 pub trait ReceiptStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError>;
+    /// One bounded page of one tenant's export stream (the
+    /// tenant's subsequence of the chain), with the stream's
+    /// head as of the same read. `after_seq` is the cursor:
+    /// only receipts at global chain positions strictly
+    /// after it are page candidates (`None` starts at the
+    /// stream's first receipt). At most `limit` receipts are
+    /// returned — and, in a store that holds the chain, at
+    /// most `limit` are *cloned*: the scan reads positions
+    /// and tenant ids and counts the stream's head in the
+    /// same pass; it does not copy the chain to cut a page
+    /// from it. The head counts the whole stream, not the
+    /// page, so a caller walking pages holds the HR-2a
+    /// expectation for the reassembled stream from the same
+    /// snapshot that cut the page.
+    fn receipts_page(
+        &self,
+        tenant: &TenantId,
+        after_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<ReceiptPage, StoreError>;
     fn append_receipt(&mut self, receipt: Receipt) -> Result<(), StoreError>;
 }
 

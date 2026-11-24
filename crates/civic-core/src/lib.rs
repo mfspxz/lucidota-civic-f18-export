@@ -75,7 +75,7 @@ pub use messaging::{
 pub use policy::TenantPolicy;
 pub use receipt::{
     verify_chain, verify_chain_against_head, verify_chain_jsonl, verify_chain_jsonl_against_head,
-    verify_tenant_export, ChainHead, Receipt, ReceiptDraft, ReceiptEvent,
+    verify_tenant_export, ChainHead, ExportHead, Receipt, ReceiptDraft, ReceiptEvent, ReceiptPage,
 };
 pub use relationships::{
     derive_view, live_declaration, DeclarationState, PeerAddress, PeerContact,

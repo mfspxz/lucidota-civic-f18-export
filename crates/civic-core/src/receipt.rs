@@ -425,6 +425,78 @@ impl ChainHead {
     }
 }
 
+/// The head of one tenant's export stream: the tenant's
+/// subsequence of the chain, as an expectation a page walk
+/// can be checked against. `count` is how many receipts the
+/// subsequence holds; `seq` and `head` are the global chain
+/// position and the content id of its last receipt (both
+/// `None` iff `count == 0` — the `ChainHead` coherence rule
+/// in stream dress). The HR-2a discipline applies unchanged:
+/// the value convicts a shortened walk only if the caller
+/// keeps it independently of the walk itself. A page
+/// response carries the head of the snapshot it was cut
+/// from; a client that records a head from one moment and
+/// checks a later walk against it holds exactly that
+/// independence.
+///
+/// For a single-tenant store the export stream IS the
+/// chain, and `ExportHead::chain_head` gives the `ChainHead`
+/// the whole-chain verifier expects. For a multi-tenant
+/// store the subsequence itself is bound to the chain by
+/// `verify_tenant_export`, and this head is the walk's own
+/// completeness expectation: the reassembled pages must
+/// hold `count` receipts and end at `head`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportHead {
+    /// Number of receipts in the export stream.
+    pub count: u64,
+    /// Global chain position of the stream's last receipt.
+    pub seq: Option<u64>,
+    /// Content id of the stream's last receipt.
+    pub head: Option<String>,
+}
+
+impl ExportHead {
+    /// The expectation for an empty export stream.
+    pub fn empty() -> ExportHead {
+        ExportHead {
+            count: 0,
+            seq: None,
+            head: None,
+        }
+    }
+
+    /// The whole-chain expectation this head carries when
+    /// the stream is a whole chain (a single-tenant store):
+    /// the same count and last content id in `ChainHead`'s
+    /// shape, for `verify_chain_against_head`.
+    pub fn chain_head(&self) -> ChainHead {
+        ChainHead {
+            count: self.count,
+            head: self.head.clone(),
+        }
+    }
+}
+
+/// One bounded page of an export stream, with the stream's
+/// head as of the same snapshot. The page and the head are
+/// produced by one store read, so they describe one moment:
+/// a walk that reassembles pages until it holds
+/// `head.count` receipts ending at `head.head` has the
+/// whole stream as of its last page's snapshot, and a walk
+/// that stops short — or is handed pages out of order —
+/// fails that check. `receipts` never holds more than the
+/// `limit` the caller asked the store for: the bound is in
+/// the read, not in a later truncation of a whole-stream
+/// snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptPage {
+    /// The page's receipts, in chain order.
+    pub receipts: Vec<Receipt>,
+    /// The export stream's head as of this page's snapshot.
+    pub head: ExportHead,
+}
+
 /// Verify a chain's integrity *and* its completeness against an
 /// independently supplied expected head. Internal verification
 /// runs first (`verify_chain`); then the chain's length must

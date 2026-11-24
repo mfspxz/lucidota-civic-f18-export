@@ -38,7 +38,7 @@ use civic_core::mesh::{
     AppliedOpRecord, ConflictId, ConflictRecord, NodeId, OpRecord, PeerDeclaration, ReVerdictRecord,
 };
 use civic_core::messaging::{Message, NotificationChannel, NotificationPreference, OutboxEntry};
-use civic_core::receipt::Receipt;
+use civic_core::receipt::{ExportHead, Receipt, ReceiptPage};
 use civic_core::relationships::RelationshipDeclaration;
 use civic_core::resources::{
     InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
@@ -1722,6 +1722,41 @@ impl ReceiptStore for MemoryStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
         Ok(self.receipts.clone())
     }
+    fn receipts_page(
+        &self,
+        tenant: &TenantId,
+        after_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<ReceiptPage, StoreError> {
+        // The bounded read the trait promises: the scan
+        // walks chain positions and tenant ids and clones
+        // only the receipts that land in the page — never
+        // the chain, never the whole stream. The stream's
+        // head (count + last position + last content id) is
+        // counted over the whole stream in the same pass,
+        // so the page and its head describe one moment.
+        let mut receipts = Vec::new();
+        let mut count = 0u64;
+        let mut last: Option<&Receipt> = None;
+        for r in &self.receipts {
+            if &r.tenant != tenant {
+                continue;
+            }
+            count += 1;
+            last = Some(r);
+            if receipts.len() < limit && after_seq.is_none_or(|a| r.seq > a) {
+                receipts.push(r.clone());
+            }
+        }
+        Ok(ReceiptPage {
+            receipts,
+            head: ExportHead {
+                count,
+                seq: last.map(|r| r.seq),
+                head: last.map(|r| r.id.clone()),
+            },
+        })
+    }
     fn append_receipt(&mut self, receipt: Receipt) -> Result<(), StoreError> {
         self.receipts.push(receipt);
         Ok(())
@@ -3139,6 +3174,17 @@ impl UsageStore for AppendLogStore {
 impl ReceiptStore for AppendLogStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
         self.inner.receipts()
+    }
+    fn receipts_page(
+        &self,
+        tenant: &TenantId,
+        after_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<ReceiptPage, StoreError> {
+        // A read, like `receipts`: it delegates to the
+        // in-memory image the log replays into and appends
+        // nothing of its own.
+        self.inner.receipts_page(tenant, after_seq, limit)
     }
     fn append_receipt(&mut self, receipt: Receipt) -> Result<(), StoreError> {
         delegate!(
