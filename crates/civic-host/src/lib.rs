@@ -95,9 +95,9 @@
 //! signing identity (`Kernel::bind_mesh`); the peer
 //! declarations already on record in the store stand — serve
 //! provisions none, exactly as the CLI's mesh verbs open the
-//! kernel. The surface is two routes, `GET /t/{tenant}/mesh/
-//! export` and `POST /t/{tenant}/mesh/import`, carrying the
-//! very bytes the CLI's file exchange carries: export renders
+//! kernel. The surface is three routes: `GET /t/{tenant}/
+//! mesh/export` and `POST /t/{tenant}/mesh/import`, carrying
+//! the very bytes the CLI's file exchange carries — export renders
 //! `Kernel::export_ops`' signed operations, import feeds a
 //! signed-operation list to `Kernel::import_op`, whose
 //! re-execution is the only validation — the host adds no
@@ -127,6 +127,24 @@
 //! own effective capabilities, and an imported operation
 //! still faces re-execution, whichever surface was used
 //! first.
+//!
+//! The revocation ceremony has a hosted verb too
+//! (follow-up 22). `POST /t/{tenant}/mesh/unpair` performs
+//! `Kernel::revoke_peer` for the route's tenant — follow-up
+//! 17's deployment-record act, projected the way follow-up
+//! 14 projected the exchange verbs. The body names only the
+//! peer's node; the tenant is the route's, so the route
+//! cannot be spent on another tenant's peer state. The
+//! gate is the mesh surface's own (a principal bound to
+//! the route's tenant), the kernel's typed refusals keep
+//! their names on the wire (`PeerNotDeclared`,
+//! `PeerAlreadyRevoked`), and a refused call writes
+//! nothing — the kernel reads before it records, and the
+//! already-open host kernel has no rebind trace to fear.
+//! Success answers the revocation record itself, the same
+//! record the deployment log holds. §11 holds throughout:
+//! a deployment act beside the pipeline, not a command in
+//! it, and no tenant-chain receipt is written.
 //!
 //! The rendered skin (follow-up 15) is the read surface one
 //! layer further out still: `GET /t/{tenant}/skin` serves
@@ -164,8 +182,8 @@ use civic_core::capability::CapabilityGrant;
 use civic_core::identity::IdentityAssurance;
 use civic_core::{
     AuthenticatedPrincipal, BindError, Command, ContentDocumentId, DenyReason, ExecutionOutcome,
-    IdentityBinding, ImportOutcome, Kernel, NodeIdentity, PersonId, ReadOutcome, Receipt,
-    Repository, Request, SignedOp, TenantId,
+    IdentityBinding, ImportOutcome, Kernel, MeshError, NodeId, NodeIdentity, PersonId, ReadOutcome,
+    Receipt, Repository, Request, SignedOp, TenantId,
 };
 use civic_organelle::{BindingDenial, DenyKind, ToolBinding, ToolRequest, TypedBinding};
 use civic_project::{ProjectionError, ReadView};
@@ -570,6 +588,7 @@ impl<S: Repository + Send + 'static> Host<S> {
             ["tools", codon, op] => self.handle_tool(path_tenant, codon, op, req, now),
             ["mesh", "export"] => self.handle_mesh_export(path_tenant, req, query),
             ["mesh", "import"] => self.handle_mesh_import(path_tenant, req, now),
+            ["mesh", "unpair"] => self.handle_mesh_unpair(path_tenant, req),
             _ => HttpResponse::json(404, &serde_json::json!({ "error": "no such route" })),
         }
     }
@@ -981,6 +1000,103 @@ impl<S: Repository + Send + 'static> Host<S> {
         )
     }
 
+    /// One hosted peer revocation (follow-up 22):
+    /// `POST /t/{tenant}/mesh/unpair`, body the peer's node
+    /// name in a small projection — `{"node": "<name>"}` —
+    /// the CLI's `mesh unpair --node` in transport shape.
+    ///
+    /// The act is `Kernel::revoke_peer` for the route's
+    /// tenant, verbatim. The kernel reads the peer state
+    /// first and either records the revocation or refuses
+    /// typed, writing nothing; the host's kernel is already
+    /// open, so the CLI's read-before-write discipline
+    /// (refuse before opening, lest the rebind's grant trace
+    /// land in the log) has no analogue here — a refused
+    /// call appends nothing, which the surface test proves
+    /// byte for byte against the deployment log. The
+    /// ceremony is a deployment act (§11, the mapping
+    /// follow-up 9 established for pairing itself): it
+    /// writes a deployment record, never a tenant-chain
+    /// receipt, and it never enters the command pipeline.
+    ///
+    /// The transport gate is the mesh surface's own, in the
+    /// receipts idiom: the caller must be a principal bound
+    /// to the route's tenant. The credential gates only who
+    /// may *ask* this node to revoke; the revocation's
+    /// force is the node's own record, not the network
+    /// (§10). The body names only a node — the tenant is
+    /// the route's — so the route cannot be spent on
+    /// another tenant's peer state. Success answers 200
+    /// with the revocation record itself, the same record
+    /// the deployment log holds: the act is provable from
+    /// the response and from the record alone. The typed
+    /// refusals keep the kernel's names, under the host's
+    /// standing status summaries: `PeerNotDeclared` renders
+    /// 404 (no such peer stands for this tenant — the
+    /// NotFound summary), `PeerAlreadyRevoked` 409 (the
+    /// act conflicts with the revocation that already
+    /// stands — the Conflict summary); an infrastructure
+    /// failure renders 503 in the mesh export's idiom.
+    fn handle_mesh_unpair(&self, path_tenant: Option<&str>, req: &HttpRequest) -> HttpResponse {
+        if req.method != "POST" {
+            return HttpResponse::json(405, &serde_json::json!({ "error": "method not allowed" }));
+        }
+        if !self.mesh {
+            return HttpResponse::json(
+                404,
+                &serde_json::json!({ "error": "no mesh surface in this deployment" }),
+            );
+        }
+        let tenant = match self.select_tenant(path_tenant, req) {
+            Ok(t) => t,
+            Err(reason) => return outcome_response(ExecutionOutcome::Denied(reason)),
+        };
+        let body: UnpairRequest = match serde_json::from_slice(&req.body) {
+            Ok(b) => b,
+            Err(e) => {
+                return outcome_response(ExecutionOutcome::Denied(DenyReason::SchemaInvalid(
+                    format!("unpair body is not a peer revocation request projection: {e}"),
+                )))
+            }
+        };
+        let principal = match self.resolve_principal(req) {
+            None => return outcome_response(ExecutionOutcome::Denied(DenyReason::Unauthenticated)),
+            Some(p) => p,
+        };
+        if principal.bound_tenant.as_ref() != Some(&tenant) {
+            return outcome_response(ExecutionOutcome::Denied(
+                DenyReason::PrincipalBoundElsewhere,
+            ));
+        }
+        let mut kernel = self.kernel.lock().expect("kernel lock");
+        match kernel.revoke_peer(&tenant, &NodeId::new(body.node)) {
+            Ok(revocation) => HttpResponse::json(
+                200,
+                &serde_json::to_value(&revocation).unwrap_or(serde_json::Value::Null),
+            ),
+            Err(MeshError::PeerNotDeclared { node, tenant }) => HttpResponse::json(
+                404,
+                &serde_json::json!({
+                    "error": "PeerNotDeclared",
+                    "node": node.to_string(),
+                    "tenant": tenant.to_string(),
+                }),
+            ),
+            Err(MeshError::PeerAlreadyRevoked { node, tenant }) => HttpResponse::json(
+                409,
+                &serde_json::json!({
+                    "error": "PeerAlreadyRevoked",
+                    "node": node.to_string(),
+                    "tenant": tenant.to_string(),
+                }),
+            ),
+            Err(e) => HttpResponse::json(
+                503,
+                &serde_json::json!({ "error": format!("mesh unpair unavailable: {e:?}") }),
+            ),
+        }
+    }
+
     fn handle_content(
         &self,
         path_tenant: Option<&str>,
@@ -1176,6 +1292,18 @@ impl Host<AppendLogStore> {
         let kernel = self.kernel.lock().expect("kernel lock");
         kernel.store().digest()
     }
+}
+
+/// The wire shape of one hosted peer revocation
+/// (follow-up 22): the peer's node name — the CLI's
+/// `mesh unpair --node` in transport shape. The tenant is
+/// the route's, never the body's: a revocation is recorded
+/// for the tenant the caller's credential belongs to, and
+/// a body that could name another tenant would be a way
+/// to spend this route on someone else's peer state.
+#[derive(Deserialize)]
+struct UnpairRequest {
+    node: String,
 }
 
 /// The wire shape of one tool invocation: the organelle's
