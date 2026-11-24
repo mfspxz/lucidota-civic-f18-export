@@ -1593,3 +1593,22 @@ measurement run, the measurement was re-run with
 the final binary rather than argued equivalent.
 Journal: followup-pagination-load.md; receipts
 f20-001…f20-003.
+
+## Follow-up — serve organelles: the configuration source (2026-11-24)
+
+Follow-up 19's combined opening had exactly one consumer, and it was a
+test. Now `civic serve` reads `organelles.json` — the deployment's tool
+bindings in the binding layer's own data shape, plus its write roots —
+registers the shipped reference organelles the bindings name (`la`,
+`kv`: the purely local set, no network, no credentials), and opens
+through follow-up 19's constructor when mesh is also present. No file,
+and the openings are follow-up 14's, byte for byte. A torn file, a codon
+the binary doesn't ship, a misdeclared capability, a write root that
+isn't there: four typed refusals, four different reasons, all before
+the socket opens. The E2E runs one deployment through both surfaces —
+a granted tool call lands its line in the deployment's own ledger file
+while the civic chain doesn't move a byte, then a signed op imports
+Applied and the receiving chain grows by exactly one. The honest
+wrinkle the test caught first: the host denied the fixture's own write
+for addressing through `..`, receipted the denial, and was right.
+Journal: followup-serve-organelles.md; receipts f21-001…f21-003.
