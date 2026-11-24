@@ -193,6 +193,48 @@ impl<S: Repository> Kernel<S> {
         Ok(kernel)
     }
 
+    /// Provision (or re-provision) a usage budget for one
+    /// principal in one tenant (Phase 12, §8, ST-08).
+    /// Deployment is the only source of budgets — there is no
+    /// budget command and no configuration path, for the same
+    /// reason there is no configuration path that mints a
+    /// principal (ST-09): a cap the tenant could set on the
+    /// assistant through the assistant's own surface would not
+    /// be a cap. Re-provisioning must name the revision it
+    /// replaces; a stale provision is a typed conflict at the
+    /// store, surfaced here as a bind-class error. A zero
+    /// limit or zero period is refused outright: a budget
+    /// that cannot cap is the F-08 failure wearing a
+    /// configuration costume.
+    pub fn provision_budget(
+        &mut self,
+        budget: crate::budget::UsageBudget,
+    ) -> Result<(), BindError> {
+        if budget.limit == 0 || budget.period_seconds <= 0 {
+            return Err(BindError::StoreUnavailable(format!(
+                "invalid usage budget for {} in {}: limit {} / period {}s cannot cap",
+                budget.principal, budget.tenant, budget.limit, budget.period_seconds
+            )));
+        }
+        let existing = self
+            .store
+            .get_budget(&budget.tenant, &budget.principal)
+            .map_err(|e| BindError::StoreUnavailable(format!("{e:?}")))?;
+        let expected = existing.map(|b| b.revision);
+        if budget.revision != crate::id::Revision(expected.map_or(1, |r| r.0 + 1)) {
+            return Err(BindError::StoreUnavailable(format!(
+                "usage budget for {} in {} must carry revision {}, got {}",
+                budget.principal,
+                budget.tenant,
+                expected.map_or(1, |r| r.0 + 1),
+                budget.revision.0
+            )));
+        }
+        self.store
+            .commit_budget(expected, budget)
+            .map_err(|e| BindError::StoreUnavailable(format!("{e:?}")))
+    }
+
     /// This node's mesh name, when it has a signing identity.
     pub fn node_id(&self) -> Option<crate::mesh::NodeId> {
         self.node.as_ref().map(|n| n.node.clone())
@@ -970,6 +1012,76 @@ impl<S: Repository> Kernel<S> {
                     },
                     now,
                 );
+            }
+        }
+        // Stage 5.5 — usage budget (§8, ST-08). Only a
+        // principal with a provisioned budget record is
+        // budget-subject; automations and assistants are
+        // provisioned, humans ordinarily are not. The claim
+        // shape is Phase 3's: read the accounting record and
+        // commit the incremented counter in this stage, so
+        // the count the command is judged against is the
+        // count inside its own authorization, never a stale
+        // read — and a state-stage denial afterwards has
+        // still spent the turn it took. ANY failure reading
+        // or writing the accounting records is Unknown, and
+        // Unknown does not mutate: an unreadable ledger is
+        // never read as zero usage (F-08). A budget read
+        // failure is likewise Unknown — the kernel cannot
+        // distinguish "no budget provisioned" from "budget
+        // unreadable" without the read, and only the first
+        // may proceed.
+        match self.store.get_budget(&tenant_id, &principal.person_id) {
+            Err(e) => {
+                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                    "{e:?}"
+                )))
+            }
+            Ok(None) => {}
+            Ok(Some(budget)) => {
+                let usage = match self.store.get_usage(&tenant_id, &principal.person_id) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(
+                            format!("{e:?}"),
+                        ))
+                    }
+                };
+                let (window_start, used, expected) = match &usage {
+                    Some(u) if now < u.window_start.saturating_add(budget.period_seconds) => {
+                        (u.window_start, u.used, Some(u.revision))
+                    }
+                    // An expired window is replaced, not
+                    // created over: the commit names the old
+                    // record's revision, so a rollover is a
+                    // revision-checked transition like every
+                    // other write in the system.
+                    Some(u) => (now, 0, Some(u.revision)),
+                    None => (now, 0, None),
+                };
+                if used >= budget.limit {
+                    return self.deny_receipted(
+                        &tenant_id,
+                        Some(&principal),
+                        &req.command,
+                        DenyReason::BudgetExhausted {
+                            limit: budget.limit,
+                        },
+                        now,
+                    );
+                }
+                let record = crate::budget::UsageRecord {
+                    tenant: tenant_id.clone(),
+                    principal: principal.person_id.clone(),
+                    revision: crate::id::Revision(expected.map_or(1, |r| r.0 + 1)),
+                    window_start,
+                    used: used + 1,
+                };
+                if let Err(e) = self.store.commit_usage(expected, record) {
+                    return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                        "{e:?}"
+                    )));
+                }
             }
         }
         // Stages 6–8 — kernel authorization over state, transaction,
