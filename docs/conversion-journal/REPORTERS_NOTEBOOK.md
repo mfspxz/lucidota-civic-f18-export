@@ -1238,3 +1238,74 @@ history rewritten). The lesson is now twice-proven in this
 repo: in a shared tree, both the index and the worktree are
 loaded weapons, and a lane's commit verb has to match where
 its changes actually live.
+
+Interesting:
+Follow-up 14's fork — build a hosted mesh transport or
+verdict against it — was settled by reading, not taste:
+§11 prescribes a mechanism and no carrier, §25 makes
+transports projections, and follow-up 9's "people carry
+files" turned out to be a lane describing its own scope,
+not a design ruling. The sentence that decided it was
+Phase 10's own: "§25 makes clients projections, and a
+mesh transport is one; it is unbuilt." Unbuilt is a
+state, not a prohibition. `civic serve` now binds the
+node identity when mesh.json exists and projects
+export_ops/import_op over the host's authenticated
+surface — verdict strings copied from the CLI verbatim,
+so the two projections of one kernel verb cannot drift
+apart in meaning. Journal: followup-serve-mesh.md;
+receipts f14-001…f14-003.
+
+Interesting:
+The mesh surface inherited follow-up 12's lock lesson
+without being asked twice: export snapshots the signed
+operations under the kernel lock and serialises outside
+it, because a new surface should arrive already knowing
+what the load measurement taught the old ones.
+
+## Follow-up — §35 refresh: the facts file catches up (2026-11-24)
+
+The generated status was two months of follow-ups
+stale — it still described the estate at follow-up 1's
+close. This lane reconciled BLOG_FACTS against every
+follow-up committed since and regenerated. The count
+moved 15 → 24 proven-resolved, 0 unresolved, 5 UNKNOWN,
+2 DISPROVEN, and the UNKNOWN list shrank in kind if not
+in number: hosted throughput is no longer "never
+measured" — the claim now carries follow-up 8's plateau
+and keeps only the adequacy judgement as UNKNOWN, the
+one text edit in the pass, disclosed in the journal
+rather than smoothed.
+
+Two closures the notebook owed itself: the follow-up-3
+entry above left the organelle binding's composition
+point unwired as its bad result — follow-up 4 wired it
+(host accessor + the tools route), and a claim now
+stands on its tests. And the HR-2a postscript's "the
+pal CLI remains unbuilt" was already superseded by the
+CLI entry beneath it; this entry is the pointer that
+says so, the postscript itself untouched.
+
+Interesting:
+Two of this lane's claims died by their owners' hands,
+and that is the system working. I wrote relationships
+and skin claims from the follow-ups' test anchors;
+follow-ups 6 and 11 then wrote their own — sharper,
+better anchored (the directory-scope intersection, the
+dependency test). Mine are deleted, theirs stand. A
+facts file with two voices per capability would be a
+liar by duplication: every number in the generated
+report counts claims, so a duplicate inflates the
+proven column without adding a fact.
+
+Bad result (the honest remainder):
+The committed tree does not compile on its own —
+follow-up 6's code landed in two pieces across two
+lanes' commits, and HEAD is missing the module wiring
+that lives, uncommitted, in its kernel files. Every
+gate in this lane ran on the shared tree because the
+shared tree is the only whole one. The next refresh
+owes the re-verdict claims (follow-up 7, staged as I
+write) and should be run by whoever finds the tree
+committed whole. Journal: followup-report-refresh.md;
+receipts f13-001…f13-004.
