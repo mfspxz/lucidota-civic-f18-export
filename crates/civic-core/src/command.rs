@@ -9,15 +9,16 @@
 //! carries transport tenant context which must agree with it
 //! (§3: disagreement is ambiguity, and ambiguity is DENY).
 
+use crate::content::ContentSection;
 use crate::domain::DependencyKind;
 use crate::events::MAX_OCCURRENCES;
 use crate::forms::{FileAttachment, FormFieldDefinition, ReviewDecision};
 use crate::id::{
-    AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
-    InventoryObservationId, MembershipId, MessageId, MilestoneId, NotificationPreferenceId,
-    OccurrenceId, OrganizationId, OutboxEntryId, PersonId, PlaceId, ProjectId, ReservationId,
-    ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId, Revision, ScheduleId,
-    SubmissionId, TenantId, WorkOrderId,
+    AssignmentId, ContentDocumentId, DependencyId, EventId, FileGrantId, FileReferenceId,
+    FormDefinitionId, InventoryObservationId, MembershipId, MessageId, MilestoneId,
+    NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId, PersonId, PlaceId,
+    ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId,
+    Revision, ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 use crate::messaging::{NotificationChannel, NotificationClass};
 use crate::tenant::TenantConfiguration;
@@ -402,6 +403,58 @@ pub enum Command {
         reason: String,
         expected_revision: Revision,
     },
+    CreateDocument {
+        tenant: TenantId,
+        document: ContentDocumentId,
+        /// The document's kind ("page", "announcement" —
+        /// tenant vocabulary, carried, never interpreted).
+        kind: String,
+        title: String,
+        /// Who authors the document (subject-checked: a
+        /// self-only capability authors only its holder's
+        /// documents). Authorship is the draft read question's
+        /// first yes.
+        author: PersonId,
+        /// The body's first revision: structured sections,
+        /// validated for shape here and minted as content
+        /// revision 1 by the kernel. The document is born a
+        /// Draft — creating content never publishes it.
+        sections: Vec<ContentSection>,
+    },
+    ReviseDocument {
+        tenant: TenantId,
+        document: ContentDocumentId,
+        /// The new body, whole: a revision replaces the
+        /// section list, it does not patch it — the previous
+        /// revision stays stored and readable under its own
+        /// number, which is what makes a publish pointer
+        /// meaningful. There is no partial-save path, because
+        /// a partial save is the source's whole-blob upsert
+        /// with extra steps (F-06).
+        sections: Vec<ContentSection>,
+        /// The document entity revision the editor read. A
+        /// stale editor receives a typed Conflict — never a
+        /// silent overwrite of the revision another editor
+        /// just minted.
+        expected_revision: Revision,
+    },
+    PublishDocument {
+        tenant: TenantId,
+        document: ContentDocumentId,
+        /// The content revision readers will see (1-based;
+        /// must already exist — publishing names a finished
+        /// revision, it does not create one). The pointer may
+        /// name any existing revision, including an older one:
+        /// rolling back is republishing what was, not editing
+        /// history.
+        content_revision: u64,
+        expected_revision: Revision,
+    },
+    WithdrawDocument {
+        tenant: TenantId,
+        document: ContentDocumentId,
+        expected_revision: Revision,
+    },
 }
 
 /// The capability a command requires: `(action, object_type)`.
@@ -463,6 +516,16 @@ pub const KNOWN_ACTIONS: &[(&str, &str)] = &[
     ("notification.queue", "OutboxEntry"),
     ("notification.deliver", "OutboxEntry"),
     ("notification.fail", "OutboxEntry"),
+    ("content.create", "ContentDocument"),
+    ("content.revise", "ContentDocument"),
+    ("content.publish", "ContentDocument"),
+    ("content.withdraw", "ContentDocument"),
+    // No command requires this action: it is the read-side
+    // authority the kernel's draft-content question checks
+    // (Phase 7, the Phase 6 read-question pattern). It lives
+    // in the table so role definitions may carry it and
+    // tenant policy may name it.
+    ("content.review", "ContentDocument"),
 ];
 
 pub fn object_type_for_action(action: &str) -> Option<&'static str> {
@@ -514,7 +577,11 @@ impl Command {
             | Command::SetNotificationPreference { tenant, .. }
             | Command::QueueNotification { tenant, .. }
             | Command::MarkDelivered { tenant, .. }
-            | Command::MarkFailed { tenant, .. } => tenant,
+            | Command::MarkFailed { tenant, .. }
+            | Command::CreateDocument { tenant, .. }
+            | Command::ReviseDocument { tenant, .. }
+            | Command::PublishDocument { tenant, .. }
+            | Command::WithdrawDocument { tenant, .. } => tenant,
         }
     }
 
@@ -563,6 +630,10 @@ impl Command {
             Command::QueueNotification { .. } => ("notification.queue", "OutboxEntry"),
             Command::MarkDelivered { .. } => ("notification.deliver", "OutboxEntry"),
             Command::MarkFailed { .. } => ("notification.fail", "OutboxEntry"),
+            Command::CreateDocument { .. } => ("content.create", "ContentDocument"),
+            Command::ReviseDocument { .. } => ("content.revise", "ContentDocument"),
+            Command::PublishDocument { .. } => ("content.publish", "ContentDocument"),
+            Command::WithdrawDocument { .. } => ("content.withdraw", "ContentDocument"),
         };
         RequiredCapability {
             action,
@@ -1117,6 +1188,49 @@ impl Command {
                 non_empty("tenant id", tenant.as_str())?;
                 non_empty("outbox entry id", entry.as_str())?;
                 non_empty("failure reason", reason)?;
+            }
+            Command::CreateDocument {
+                tenant,
+                document,
+                kind,
+                title,
+                author,
+                sections,
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("document id", document.as_str())?;
+                non_empty("document kind", kind)?;
+                non_empty("document title", title)?;
+                non_empty("author id", author.as_str())?;
+                crate::content::validate_sections(sections)?;
+            }
+            Command::ReviseDocument {
+                tenant,
+                document,
+                sections,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("document id", document.as_str())?;
+                crate::content::validate_sections(sections)?;
+            }
+            Command::PublishDocument {
+                tenant,
+                document,
+                content_revision,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("document id", document.as_str())?;
+                if *content_revision == 0 {
+                    return Err(
+                        "content revisions are 1-based; revision 0 does not exist".to_string(),
+                    );
+                }
+            }
+            Command::WithdrawDocument { tenant, document, .. } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("document id", document.as_str())?;
             }
         }
         Ok(())

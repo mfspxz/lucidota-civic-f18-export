@@ -122,6 +122,24 @@ pub enum ReceiptEvent {
     /// Phase 6: a delivery worker reported an outbox entry
     /// failed, with the reason in the detail.
     NotificationFailed,
+    /// Phase 7: a content document was created, born a Draft,
+    /// with content revision 1 minted in the same act. The
+    /// detail records the kind and the author.
+    DocumentCreated,
+    /// Phase 7: a document was revised — a new immutable
+    /// content revision was minted. The detail records the
+    /// content revision number and the section count. The
+    /// publish pointer did not move: what readers see is
+    /// unchanged by this act.
+    DocumentRevised,
+    /// Phase 7: a document's publish pointer was moved to the
+    /// named content revision (in the detail). This is the
+    /// only act that changes what readers see.
+    DocumentPublished,
+    /// Phase 7: a published document was withdrawn. The detail
+    /// records the last-published revision, which stays on the
+    /// record as history.
+    DocumentWithdrawn,
     /// An authorized-context command was denied. Carries the reason
     /// in the receipt's `detail`.
     AuthorizationDenied,
