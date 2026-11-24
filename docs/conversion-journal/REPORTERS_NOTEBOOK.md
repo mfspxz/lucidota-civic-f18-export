@@ -1692,3 +1692,70 @@ propagation — the loop learns of a revocation at the next
 cycle or the next verdict; nothing pushes the news.
 Journal: followup-serve-sync.md; receipts
 f23-001…f23-003.
+
+## Follow-up 7 — the re-verdict model, completed (2026-11-24)
+
+Follow-up 7's code has been load-bearing for months of
+lane-time — follow-ups 9, 14, 17 and 23 all built on its
+verdict semantics — while the follow-up itself was never
+closed: its journal sat worktree-only, its receipts were
+never appended, and follow-up 13's refresh left its §35
+claim pair explicitly pending "after its commits land."
+Its code landed the way several early follow-ups did,
+split across sibling sweep commits (follow-up 5's
+`d005158`, follow-up 6's `d2526c6`), and the completion
+lane's first job was archaeology: find the commits by
+content, verify every named type, trait, kernel method
+and test present at HEAD, and measure the code by item
+spans (≈378 core + adapter lines, 407 test lines)
+because no single diff counts a sweep landing.
+
+The completion began from a damaged tree: a dead lane
+had left the shared index holding a partial tree — 110
+tracked paths diverged in the index alone, staged
+deletions of files that sat intact on disk. The audit
+found every worktree file byte-identical to HEAD except
+two re-signed sidecars, and those two were the
+incident's one piece of real work: the sidecars
+committed at `c8d72c3` for SECURITY_TRANSFORMATION.md
+and phase-12-review.md do not verify against their
+files (proven in place), and the re-signatures do. The
+index was restored path by path; the re-signatures were
+kept and committed (`fee7db2`) rather than restored
+away. Gates then ran on a clean export of the repaired
+HEAD: fmt clean, clippy clean, 197/197.
+
+What the model itself is, in one breath: Phase 10's
+registry keeps the first verdict forever, which makes
+replays honest and settlement invisible — after a
+conflict resolves, the registry still says `Conflicted`
+about operations that have since landed or been
+compensated. The re-verdict is the receipted later word
+that does not revise the first one: an append-only
+record naming the subject op, the resolved conflict it
+rests on, and a disposition — Stands, CompensatedBy a
+named command whose op id must resolve to that very
+command in the log, or Superseded. The effective
+verdict is a fold, not an edit. The end-to-end test
+settles the Phase 10 capacity over-claim at both nodes
+and proves the healed chains remain prefixes of the
+grown ones.
+
+The §35 pair reconciles exactly as follow-up 13
+pre-recorded it. The DISPROVEN claim — a mesh op
+rejected before its authority can be re-decided once
+the missing ops land — stands verbatim: this mechanism
+sits beside Phase 10's verdict and does not rewrite it,
+and a terminally rejected op still has no path back.
+The UNKNOWN claim — a re-verdict model *for terminal
+rejections* — also stands: what landed settles
+conflicted operations, and a rejected operation has no
+conflict to settle against, so the rejection half
+remains undesigned and is named so in the journal. One
+PROVEN claim joins BLOG_FACTS (line 36) for the
+mechanism that did land. Still unbuilt, as the journal
+names: re-deciding a terminal `RejectedRemote`,
+re-verdict propagation across nodes, and any mesh
+transport to carry dispositions.
+Journal: followup-reverdict.md; receipts
+f7-001…f7-003.
