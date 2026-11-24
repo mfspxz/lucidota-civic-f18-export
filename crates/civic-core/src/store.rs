@@ -15,11 +15,15 @@
 use crate::capability::{CapabilityGrant, Membership, Role};
 use crate::domain::{Assignment, Dependency, Milestone, Organization, Project, WorkOrder};
 use crate::events::{Event, Place, Reservation, Schedule, ScheduleOccurrence};
+use crate::forms::{
+    FileAccessGrant, FileReference, FormDefinition, FormRevision, Submission,
+};
 use crate::id::{
-    AssignmentId, DependencyId, EventId, InventoryObservationId, MembershipId, MilestoneId,
-    OccurrenceId, OrganizationId, PersonId, PlaceId, ProjectId, ReservationId,
-    ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId, Revision, RoleId,
-    ScheduleId, TenantId, WorkOrderId,
+    AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
+    FormRevisionId, InventoryObservationId, MembershipId, MilestoneId, OccurrenceId,
+    OrganizationId, PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId,
+    ResourceId, ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId,
+    TenantId, WorkOrderId,
 };
 use crate::identity::{IdentityBinding, Person};
 use crate::receipt::Receipt;
@@ -427,6 +431,111 @@ pub trait InventoryObservationStore {
     ) -> Result<(), StoreError>;
 }
 
+pub trait FormDefinitionStore {
+    fn get_form(
+        &self,
+        tenant: &TenantId,
+        id: &FormDefinitionId,
+    ) -> Result<Option<FormDefinition>, StoreError>;
+    fn locate_form(&self, id: &FormDefinitionId) -> Result<Option<TenantId>, StoreError>;
+    fn commit_form(
+        &mut self,
+        expected: Option<Revision>,
+        form: FormDefinition,
+    ) -> Result<(), StoreError>;
+    /// One minted definition revision by its derived id.
+    fn get_form_revision(
+        &self,
+        tenant: &TenantId,
+        id: &FormRevisionId,
+    ) -> Result<Option<FormRevision>, StoreError>;
+    /// Every definition revision of one form, in no promised
+    /// order (each carries its `form_revision` number). A read
+    /// for projections and tests: old revisions stay readable
+    /// because submissions pin them.
+    fn revisions_for_form(
+        &self,
+        tenant: &TenantId,
+        form: &FormDefinitionId,
+    ) -> Result<Vec<FormRevision>, StoreError>;
+    /// FormRevisions are immutable: this commit is create-only
+    /// (the kernel passes `None`; a second commit over the same
+    /// derived id is AlreadyExists).
+    fn commit_form_revision(
+        &mut self,
+        expected: Option<Revision>,
+        revision: FormRevision,
+    ) -> Result<(), StoreError>;
+}
+
+pub trait SubmissionStore {
+    fn get_submission(
+        &self,
+        tenant: &TenantId,
+        id: &SubmissionId,
+    ) -> Result<Option<Submission>, StoreError>;
+    fn locate_submission(&self, id: &SubmissionId) -> Result<Option<TenantId>, StoreError>;
+    /// Every submission against one form in this tenant, in no
+    /// promised order. A read for projections and tests — note
+    /// it takes tenant context and is a *store* surface: the
+    /// privacy rule (submitter or reviewer only) is enforced
+    /// by the kernel's read question, not by this trait.
+    fn submissions_for_form(
+        &self,
+        tenant: &TenantId,
+        form: &FormDefinitionId,
+    ) -> Result<Vec<Submission>, StoreError>;
+    fn commit_submission(
+        &mut self,
+        expected: Option<Revision>,
+        submission: Submission,
+    ) -> Result<(), StoreError>;
+}
+
+pub trait FileReferenceStore {
+    fn get_file_reference(
+        &self,
+        tenant: &TenantId,
+        id: &FileReferenceId,
+    ) -> Result<Option<FileReference>, StoreError>;
+    fn locate_file_reference(
+        &self,
+        id: &FileReferenceId,
+    ) -> Result<Option<TenantId>, StoreError>;
+    fn commit_file_reference(
+        &mut self,
+        expected: Option<Revision>,
+        reference: FileReference,
+    ) -> Result<(), StoreError>;
+}
+
+pub trait FileAccessGrantStore {
+    fn get_file_grant(
+        &self,
+        tenant: &TenantId,
+        id: &FileGrantId,
+    ) -> Result<Option<FileAccessGrant>, StoreError>;
+    fn locate_file_grant(&self, id: &FileGrantId) -> Result<Option<TenantId>, StoreError>;
+    /// Every grant ever issued for one file in this tenant,
+    /// revoked ones included: the kernel's access question
+    /// reads this set (only Active grants confer), and the
+    /// history of who had access is part of the file's record.
+    /// Note what this surface does NOT offer: there is no
+    /// tenant-wide or person-wide "all accessible files" read
+    /// the kernel answers access from — access is asked per
+    /// reference, and answered per reference (ST-04).
+    fn grants_for_file(
+        &self,
+        tenant: &TenantId,
+        file: &FileReferenceId,
+    ) -> Result<Vec<FileAccessGrant>, StoreError>;
+    fn commit_file_grant(
+        &mut self,
+        expected: Option<Revision>,
+        grant: FileAccessGrant,
+    ) -> Result<(), StoreError>;
+}
+
 pub trait ReceiptStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError>;
     fn append_receipt(&mut self, receipt: Receipt) -> Result<(), StoreError>;
@@ -458,6 +567,10 @@ pub trait Repository:
     + ResourceOfferStore
     + ResourceCommitmentStore
     + InventoryObservationStore
+    + FormDefinitionStore
+    + SubmissionStore
+    + FileReferenceStore
+    + FileAccessGrantStore
     + ReceiptStore
 {
 }
