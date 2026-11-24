@@ -30,6 +30,7 @@ use crate::receipt::Receipt;
 use crate::resources::{
     InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
 };
+use crate::sync::{SyncEntityKind, SyncRecord};
 use crate::tenant::Tenant;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +47,13 @@ pub enum StoreError {
     /// to `AuthorizationVerdict::Unknown` — infrastructure failure
     /// is never authorization (§23).
     Unavailable(String),
+    /// A line of the append log could not be replayed: the log
+    /// is corrupt at `line` (1-based). Loading fails closed —
+    /// a torn final line from a crash mid-append is reported
+    /// here, never silently truncated or skipped, and a store
+    /// that cannot account for its whole log does not open
+    /// (Phase 9).
+    CorruptLog { line: usize, detail: String },
 }
 
 /// What a storage adapter can honestly advertise (§9: a backend
@@ -670,6 +678,39 @@ pub trait ContentDocumentStore {
     ) -> Result<(), StoreError>;
 }
 
+pub trait SyncStore {
+    /// The sync record for one entity in this tenant, if one
+    /// exists. Absence is meaningful: it IS the `LocalOnly`
+    /// posture (§12), not a missing row to be defaulted by the
+    /// reader.
+    fn get_sync_record(
+        &self,
+        tenant: &TenantId,
+        kind: SyncEntityKind,
+        entity_id: &str,
+    ) -> Result<Option<SyncRecord>, StoreError>;
+    /// Which tenant, if any, holds a sync record for this
+    /// entity — no record data. The posture counterpart of the
+    /// entity `locate_*` methods (§3).
+    fn locate_sync_record(
+        &self,
+        kind: SyncEntityKind,
+        entity_id: &str,
+    ) -> Result<Option<TenantId>, StoreError>;
+    /// Every sync record in this tenant. A read for
+    /// projections and tests — this is the set Phase 10's
+    /// replication will offer to peers.
+    fn sync_records_in_tenant(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<SyncRecord>, StoreError>;
+    fn commit_sync_record(
+        &mut self,
+        expected: Option<Revision>,
+        record: SyncRecord,
+    ) -> Result<(), StoreError>;
+}
+
 pub trait ReceiptStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError>;
     fn append_receipt(&mut self, receipt: Receipt) -> Result<(), StoreError>;
@@ -709,6 +750,7 @@ pub trait Repository:
     + NotificationPreferenceStore
     + OutboxStore
     + ContentDocumentStore
+    + SyncStore
     + ReceiptStore
 {
 }

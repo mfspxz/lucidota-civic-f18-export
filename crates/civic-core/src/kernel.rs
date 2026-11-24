@@ -33,8 +33,11 @@ use crate::forms::{
     ReviewDecision, Submission, SubmissionState,
 };
 use crate::id::{
-    ContentDocumentId, FileReferenceId, MessageId, PersonId, Revision, RoleId, SubmissionId,
-    TenantId,
+    AssignmentId, ContentDocumentId, DependencyId, EventId, FileReferenceId,
+    FormDefinitionId, InventoryObservationId, MembershipId, MessageId, MilestoneId,
+    NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId, PersonId, PlaceId,
+    ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId,
+    Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 use crate::identity::AuthenticatedPrincipal;
 use crate::messaging::{
@@ -48,6 +51,7 @@ use crate::resources::{
     ResourceOffer,
 };
 use crate::store::{Repository, StoreError};
+use crate::sync::{SyncEntityKind, SyncRecord, SyncState};
 use crate::tenant::{RoleDefinition, Tenant};
 use crate::verdict::{
     BoundaryViolation, DenyReason, ExecutionOutcome, ReadOutcome, RevisionConflict, UnknownReason,
@@ -82,6 +86,17 @@ impl ReadDeny {
             ReadDeny::Unknown(r) => ReadOutcome::Unknown(r),
         }
     }
+}
+
+/// Where an entity named by (kind, id) lives, relative to a
+/// tenant context — the §3 distinction the sync commands and
+/// the posture question are answered from: present here,
+/// present under another boundary (a violation to touch), or
+/// present nowhere (an ordinary not-found).
+enum EntityPresence {
+    Here,
+    Elsewhere(TenantId),
+    Nowhere,
 }
 
 pub struct Kernel<S: Repository> {
@@ -587,6 +602,121 @@ impl<S: Repository> Kernel<S> {
                 "document {document} current revision {} missing",
                 doc.current_revision
             ))),
+            Err(e) => ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}"))),
+        }
+    }
+
+    /// Where an entity named by (kind, id) lives relative to
+    /// `tenant`: the fenced read first, the boundary-locating
+    /// read only when the fenced read finds nothing — the
+    /// same load discipline as the mutation arms (§3).
+    fn entity_presence(
+        &self,
+        tenant: &TenantId,
+        kind: SyncEntityKind,
+        entity_id: &str,
+    ) -> Result<EntityPresence, StoreError> {
+        macro_rules! probe {
+            ($id_ty:ty, $get:ident, $locate:ident) => {{
+                let id = <$id_ty>::new(entity_id);
+                match self.store.$get(tenant, &id)? {
+                    Some(_) => EntityPresence::Here,
+                    None => match self.store.$locate(&id)? {
+                        Some(other) => EntityPresence::Elsewhere(other),
+                        None => EntityPresence::Nowhere,
+                    },
+                }
+            }};
+        }
+        Ok(match kind {
+            SyncEntityKind::Person => probe!(PersonId, get_person, locate_person),
+            SyncEntityKind::Organization => {
+                probe!(OrganizationId, get_organization, locate_organization)
+            }
+            SyncEntityKind::Membership => probe!(MembershipId, get_membership, locate_membership),
+            SyncEntityKind::Project => probe!(ProjectId, get_project, locate_project),
+            SyncEntityKind::WorkOrder => probe!(WorkOrderId, get_work_order, locate_work_order),
+            SyncEntityKind::Assignment => probe!(AssignmentId, get_assignment, locate_assignment),
+            SyncEntityKind::Dependency => probe!(DependencyId, get_dependency, locate_dependency),
+            SyncEntityKind::Milestone => probe!(MilestoneId, get_milestone, locate_milestone),
+            SyncEntityKind::Place => probe!(PlaceId, get_place, locate_place),
+            SyncEntityKind::Event => probe!(EventId, get_event, locate_event),
+            SyncEntityKind::Schedule => probe!(ScheduleId, get_schedule, locate_schedule),
+            SyncEntityKind::Occurrence => probe!(OccurrenceId, get_occurrence, locate_occurrence),
+            SyncEntityKind::Reservation => {
+                probe!(ReservationId, get_reservation, locate_reservation)
+            }
+            SyncEntityKind::Resource => probe!(ResourceId, get_resource, locate_resource),
+            SyncEntityKind::ResourceNeed => probe!(ResourceNeedId, get_need, locate_need),
+            SyncEntityKind::ResourceOffer => probe!(ResourceOfferId, get_offer, locate_offer),
+            SyncEntityKind::ResourceCommitment => {
+                probe!(ResourceCommitmentId, get_commitment, locate_commitment)
+            }
+            SyncEntityKind::InventoryObservation => {
+                probe!(InventoryObservationId, get_observation, locate_observation)
+            }
+            SyncEntityKind::FormDefinition => probe!(FormDefinitionId, get_form, locate_form),
+            SyncEntityKind::Submission => probe!(SubmissionId, get_submission, locate_submission),
+            SyncEntityKind::FileReference => {
+                probe!(FileReferenceId, get_file_reference, locate_file_reference)
+            }
+            SyncEntityKind::Message => probe!(MessageId, get_message, locate_message),
+            SyncEntityKind::NotificationPreference => {
+                probe!(NotificationPreferenceId, get_preference, locate_preference)
+            }
+            SyncEntityKind::OutboxEntry => {
+                probe!(OutboxEntryId, get_outbox_entry, locate_outbox_entry)
+            }
+            SyncEntityKind::ContentDocument => {
+                probe!(ContentDocumentId, get_document, locate_document)
+            }
+        })
+    }
+
+    /// The replication-posture question (Phase 9, §12): what
+    /// is this entity's sync state?
+    ///
+    /// The authority rule is stated plainly because it is
+    /// wider than the Phase 5–7 questions': posture is
+    /// operational metadata — one of four states, no content —
+    /// so any authenticated principal bound to the tenant may
+    /// ask it about any entity in the tenant. What the answer
+    /// never does is leak across the boundary: an entity under
+    /// another tenant is a boundary violation, and one that
+    /// exists nowhere is a typed not-found, exactly as the
+    /// mutation arms treat them. An entity with no sync
+    /// record answers `LocalOnly` — absence IS that state,
+    /// not a gap the reader must default (§12).
+    pub fn sync_state(
+        &self,
+        tenant: &TenantId,
+        kind: SyncEntityKind,
+        entity_id: &str,
+        principal: Option<&AuthenticatedPrincipal>,
+    ) -> ReadOutcome<SyncState> {
+        if let Err(e) = self.read_context(tenant, principal) {
+            return e.into_outcome();
+        }
+        let what = format!("{} {entity_id}", kind.name());
+        match self.entity_presence(tenant, kind, entity_id) {
+            Ok(EntityPresence::Here) => {}
+            Ok(EntityPresence::Elsewhere(other)) => {
+                return ReadOutcome::BoundaryViolation(BoundaryViolation {
+                    entity: what,
+                    entity_tenant: other,
+                    context_tenant: tenant.clone(),
+                })
+            }
+            Ok(EntityPresence::Nowhere) => {
+                return ReadOutcome::Denied(DenyReason::NotFound { entity: what })
+            }
+            Err(e) => {
+                return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        }
+        match self.store.get_sync_record(tenant, kind, entity_id) {
+            Ok(Some(record)) => ReadOutcome::Granted(record.state),
+            Ok(None) => ReadOutcome::Granted(SyncState::LocalOnly),
             Err(e) => ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}"))),
         }
     }
@@ -3791,10 +3921,127 @@ impl<S: Repository> Kernel<S> {
                     ),
                 )
             }
+            Command::QueueForSync {
+                entity_kind,
+                entity_id,
+                ..
+            } => self.execute_sync_transition(
+                principal,
+                tenant_id,
+                cmd,
+                *entity_kind,
+                entity_id,
+                SyncState::PendingSync,
+                ReceiptEvent::SyncQueued,
+                now,
+            ),
+            Command::WithdrawFromSync {
+                entity_kind,
+                entity_id,
+                ..
+            } => self.execute_sync_transition(
+                principal,
+                tenant_id,
+                cmd,
+                *entity_kind,
+                entity_id,
+                SyncState::LocalOnly,
+                ReceiptEvent::SyncWithdrawn,
+                now,
+            ),
             Command::CreateTenant { .. } => {
                 unreachable!("CreateTenant handled by its own path")
             }
         }
+    }
+
+    /// One posture transition, shared by the two sync commands:
+    /// the target entity must exist under this tenant's
+    /// boundary (elsewhere is a violation, nowhere is a
+    /// not-found — posture for a phantom is refused), the
+    /// transition must be an edge of the one table
+    /// ([`SyncState::can_transition_to`]), and the record —
+    /// created on first use, since absence is `LocalOnly` —
+    /// commits against its own expected revision. The
+    /// entity's own revision is never touched: posture is
+    /// bookkeeping about the entity, not a mutation of it.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_sync_transition(
+        &mut self,
+        principal: &AuthenticatedPrincipal,
+        tenant_id: &TenantId,
+        cmd: &Command,
+        kind: SyncEntityKind,
+        entity_id: &str,
+        target: SyncState,
+        event: ReceiptEvent,
+        now: i64,
+    ) -> ExecutionOutcome {
+        let what = format!("{} {entity_id}", kind.name());
+        match self.entity_presence(tenant_id, kind, entity_id) {
+            Ok(EntityPresence::Here) => {}
+            Ok(EntityPresence::Elsewhere(other)) => {
+                return ExecutionOutcome::BoundaryViolation(BoundaryViolation {
+                    entity: what,
+                    entity_tenant: other,
+                    context_tenant: tenant_id.clone(),
+                })
+            }
+            Ok(EntityPresence::Nowhere) => {
+                return self.deny_receipted(
+                    tenant_id,
+                    Some(principal),
+                    cmd,
+                    DenyReason::NotFound { entity: what },
+                    now,
+                )
+            }
+            Err(e) => return self.unknown_store(e),
+        }
+        let existing = match self.store.get_sync_record(tenant_id, kind, entity_id) {
+            Ok(r) => r,
+            Err(e) => return self.unknown_store(e),
+        };
+        let current = existing
+            .as_ref()
+            .map(|r| r.state)
+            .unwrap_or(SyncState::LocalOnly);
+        if !current.can_transition_to(target) {
+            return self.deny_receipted(
+                tenant_id,
+                Some(principal),
+                cmd,
+                DenyReason::InvalidState {
+                    entity: what,
+                    detail: format!("sync state {current:?} cannot become {target:?}"),
+                },
+                now,
+            );
+        }
+        let (expected, revision) = match &existing {
+            Some(r) => (Some(r.revision), r.revision.next()),
+            None => (None, Revision::initial()),
+        };
+        let record = SyncRecord {
+            tenant: tenant_id.clone(),
+            revision,
+            entity_kind: kind,
+            entity_id: entity_id.to_string(),
+            state: target,
+        };
+        if let Err(e) = self.store.commit_sync_record(expected, record) {
+            return self.map_store_error(e, "sync record");
+        }
+        self.executed(
+            event,
+            tenant_id,
+            principal,
+            cmd,
+            entity_id,
+            revision.0,
+            now,
+            &format!("kind={} from={current:?} to={target:?}", kind.name()),
+        )
     }
 
     /// The principal's effective capabilities in a tenant: direct
@@ -3907,6 +4154,11 @@ impl<S: Repository> Kernel<S> {
             StoreError::Unavailable(detail) => {
                 ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(detail))
             }
+            StoreError::CorruptLog { line, detail } => ExecutionOutcome::Unknown(
+                UnknownReason::StoreUnavailable(format!(
+                    "corrupt append log at line {line}: {detail}"
+                )),
+            ),
         }
     }
 }
@@ -3994,6 +4246,8 @@ fn command_object_id(cmd: &Command) -> String {
         Command::ReviseDocument { document, .. } => document.to_string(),
         Command::PublishDocument { document, .. } => document.to_string(),
         Command::WithdrawDocument { document, .. } => document.to_string(),
+        Command::QueueForSync { entity_id, .. } => entity_id.clone(),
+        Command::WithdrawFromSync { entity_id, .. } => entity_id.clone(),
     }
 }
 

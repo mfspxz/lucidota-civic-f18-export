@@ -455,6 +455,32 @@ pub enum Command {
         document: ContentDocumentId,
         expected_revision: Revision,
     },
+    QueueForSync {
+        tenant: TenantId,
+        /// Which entity family the target belongs to.
+        entity_kind: crate::sync::SyncEntityKind,
+        /// The target entity's id in this tenant. The entity
+        /// must exist here — posture for a phantom is refused,
+        /// and an entity that lives under another tenant is a
+        /// boundary violation, not a queue entry (§3).
+        entity_id: String,
+        // Deliberately NO target state and NO expected
+        // revision of the sync record: the transition is
+        // computed by the kernel from committed posture
+        // against the one transition table (§12) — a client
+        // naming the state it wants would be asking the
+        // kernel to ratify an observation, the count-then-act
+        // shape this codebase keeps deleting. And there is
+        // deliberately no command that targets `Synced` or
+        // `Conflicted`: no local act can produce them (§12's
+        // honesty rule); Phase 10's validated remote
+        // operations will.
+    },
+    WithdrawFromSync {
+        tenant: TenantId,
+        entity_kind: crate::sync::SyncEntityKind,
+        entity_id: String,
+    },
 }
 
 /// The capability a command requires: `(action, object_type)`.
@@ -526,6 +552,8 @@ pub const KNOWN_ACTIONS: &[(&str, &str)] = &[
     // in the table so role definitions may carry it and
     // tenant policy may name it.
     ("content.review", "ContentDocument"),
+    ("sync.queue", "SyncRecord"),
+    ("sync.withdraw", "SyncRecord"),
 ];
 
 pub fn object_type_for_action(action: &str) -> Option<&'static str> {
@@ -581,7 +609,9 @@ impl Command {
             | Command::CreateDocument { tenant, .. }
             | Command::ReviseDocument { tenant, .. }
             | Command::PublishDocument { tenant, .. }
-            | Command::WithdrawDocument { tenant, .. } => tenant,
+            | Command::WithdrawDocument { tenant, .. }
+            | Command::QueueForSync { tenant, .. }
+            | Command::WithdrawFromSync { tenant, .. } => tenant,
         }
     }
 
@@ -634,6 +664,8 @@ impl Command {
             Command::ReviseDocument { .. } => ("content.revise", "ContentDocument"),
             Command::PublishDocument { .. } => ("content.publish", "ContentDocument"),
             Command::WithdrawDocument { .. } => ("content.withdraw", "ContentDocument"),
+            Command::QueueForSync { .. } => ("sync.queue", "SyncRecord"),
+            Command::WithdrawFromSync { .. } => ("sync.withdraw", "SyncRecord"),
         };
         RequiredCapability {
             action,
@@ -1233,6 +1265,15 @@ impl Command {
             } => {
                 non_empty("tenant id", tenant.as_str())?;
                 non_empty("document id", document.as_str())?;
+            }
+            Command::QueueForSync {
+                tenant, entity_id, ..
+            }
+            | Command::WithdrawFromSync {
+                tenant, entity_id, ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("sync target entity id", entity_id)?;
             }
         }
         Ok(())

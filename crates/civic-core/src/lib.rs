@@ -21,6 +21,7 @@ pub mod policy;
 pub mod receipt;
 pub mod resources;
 pub mod store;
+pub mod sync;
 pub mod tenant;
 pub mod verdict;
 
@@ -68,6 +69,7 @@ pub use resources::{
     ResourceCommitment, ResourceNeed, ResourceOffer,
 };
 pub use store::Repository;
+pub use sync::{SyncEntityKind, SyncRecord, SyncState};
 pub use tenant::{RoleDefinition, Tenant, TenantBoundary, TenantConfiguration, TenantContext};
 pub use verdict::{
     AuthorizationVerdict, BoundaryViolation, DenyReason, ExecutionOutcome, ReadOutcome,

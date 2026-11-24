@@ -140,6 +140,16 @@ pub enum ReceiptEvent {
     /// records the last-published revision, which stays on the
     /// record as history.
     DocumentWithdrawn,
+    /// Phase 9: an entity was declared for replication — its
+    /// sync posture moved LocalOnly -> PendingSync. The detail
+    /// records the entity kind and the transition. Nothing has
+    /// been sent anywhere; this is a declaration of intent,
+    /// receipted like any other act (§12).
+    SyncQueued,
+    /// Phase 9: an entity's replication declaration was
+    /// withdrawn — PendingSync (or Conflicted) -> LocalOnly.
+    /// The detail records the entity kind and the transition.
+    SyncWithdrawn,
     /// An authorized-context command was denied. Carries the reason
     /// in the receipt's `detail`.
     AuthorizationDenied,
