@@ -331,3 +331,81 @@ this phase deletes a file reference, because deletion is
 the irreversible act and no tenant has yet forced its
 semantics. The core's silences are starting to be as
 deliberate as its commands.
+
+## Phase 6 — messaging, preferences, outbox (2026-11-24)
+
+Security:
+The suppression decision had to be *data*, not a verdict
+on the queue command. My first instinct was to make
+QueueNotification return Unknown when the preference read
+failed — no mutation, nothing sent, done. But that repeats
+the source's move in mirror image: a failure deciding
+silently, just in the safer direction, and leaving no
+trace of what was refused or why. Born-suppressed entries
+fix the epistemics, not just the direction: the refusal is
+an inspectable, receipted fact with the Unknown recorded
+on it. Fail-closed is necessary; fail-closed *and
+auditable* is the actual invariant.
+
+Security:
+ST-05's real shape is wider than "the read errored." The
+corrupt-record test is the one that matters: an adapter
+whose preference read returns *someone else's row, claiming
+opt-in*. A scan-based adapter can't produce that; a SQL
+adapter with a bad WHERE clause can, and the source's own
+tenant fallback was the same failure one level up (another
+community's data, served as yours). The coherence check
+inside delivery_decision — the returned row must name the
+person, channel, category, and tenant the question asked
+about — is four comparisons, and it is the whole defence.
+Consent isn't a value you read; it's a value you read
+*about the right person*.
+
+Interesting:
+Essential versus optional turned out to be a question
+about what *absence* means, not about importance. Absence
+of a preference row suppresses optional mail and permits
+essential mail — but a recorded opt-out suppresses both.
+Consent on record outranks defaults in both directions;
+only the unrecorded case is class-dependent. That felt
+wrong for a day (surely essential should beat an opt-out?)
+until it didn't: an opt-out is a person saying no, and a
+system that overrides a recorded no because the message is
+important has reinvented the source's bug with better
+intentions.
+
+Interesting:
+`message.moderate` is the first action in KNOWN_ACTIONS
+that no command requires. It exists purely so the read
+question has an authority to check and a role has
+something to carry. Phase 5 bent a command action
+(submission.review) into read service; Phase 6 needed one
+with no mutation behind it at all. The action table is
+becoming a table of *authorities*, most of which back
+commands and some of which back questions — worth watching
+whether that split wants naming in the kernel contract.
+
+Bad result:
+Two of Phase 5's fixture lessons recurred in my own
+fixture within the hour: a role-name collision (my
+"Member" vs the neutral fixture's worker "Member" — the
+kernel refused the duplicate role at tenant creation,
+correctly) and the replay-digest comparison against a
+rebound kernel (bootstrap grants are additive at bind;
+Phase 3 wrote this down and I still walked into it). Both
+fixes were one-liners because the earlier phases had
+written the lessons down. That is the notebook working as
+intended — and the recurrence is recorded because a lesson
+that has to be relearned is data about the lesson's
+placement, not just its author.
+
+Bad result:
+The fmt-pass commit (85d051c) was staged with a broad add
+over crates/ and swept the untracked tests file into a
+commit whose message says "fmt pass." Content verified
+exclusively Phase 6 (five files, all mine this phase), so
+nothing foreign shipped — but the message underdescribes
+the commit, and the correction lives in the phase journal
+rather than in a rewritten history. Phase 3 disclosed the
+same species of error the same way; the pattern to fix is
+mine, and it is now written down twice.

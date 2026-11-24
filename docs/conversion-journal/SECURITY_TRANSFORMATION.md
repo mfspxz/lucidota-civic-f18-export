@@ -9,8 +9,9 @@ code existed and every entry was UNKNOWN. **Phase 1 update
 each carries a PHASE 1 EVIDENCE block naming its passing test.
 **Phase 3 update (2026-11-24): ST-03 is now PROVEN** — see its
 PHASE 3 EVIDENCE block. **Phase 5 update (2026-11-24): ST-04 is
-now PROVEN** — see its PHASE 5 EVIDENCE block. ST-05, ST-08
-remain UNKNOWN (later phases).
+now PROVEN** — see its PHASE 5 EVIDENCE block. **Phase 6 update
+(2026-11-24): ST-05 is now PROVEN** — see its PHASE 6 EVIDENCE
+block. ST-08 remains UNKNOWN (later phases).
 Source-side fixes (where the reference app already repaired
 itself) are noted as such and do not change the target state.
 
@@ -273,7 +274,56 @@ the outbox and the run receipt records the Unknown verdict.
 RECEIPT
 conversion-ledger `secaut-006`; autopsy F-05.
 
-STATE: UNKNOWN
+PHASE 6 EVIDENCE (2026-11-24)
+The named test exists and passes
+(crates/civic-store/tests/messaging.rs), and the mechanism is
+stronger than a check at send time: consent has exactly one
+representation — a `NotificationPreference` entity, one per
+(person, channel, category) — and there is no defaults table,
+no tenant fallback row, and no "effective preference" merge
+anywhere in the store surface for a failure to fall back
+into. The suppression decision is the pure function
+`messaging::delivery_decision`, answered by the kernel from
+committed state inside `QueueNotification`'s transaction;
+the command carries no client-side preference observation.
+Its answers: a coherent opt-in → Send; a coherent opt-out →
+Suppress(OptedOut), for essential and optional classes
+alike; no record → Suppress(NoOptInRecorded) for optional,
+Send for essential (essential is the class whose delivery
+may not hinge on a row existing; a *recorded* no still
+outranks it); a record naming a different person, channel,
+category, or tenant than the question → incoherent →
+Suppress(PreferenceUnknown). A failed preference read never
+reaches the function at all: the kernel maps the store
+error to Suppress(PreferenceUnknown) directly. The named
+test injects the failing store
+(`MemoryStore::failing_preference_reads`), runs the reminder
+automation (a Notifier principal — an automation with
+declared capabilities, §8), and proves: both queued entries
+(optional and essential) are born
+Suppressed(PreferenceUnknown(..)) with the failure detail on
+the entry; zero entries are Pending; a delivery report
+against a suppressed entry is refused as InvalidState; and
+both `NotificationQueued` receipts record the Unknown.
+`suppression_decision_matrix` proves the rest of the matrix,
+including the corrupt-record case via
+`MemoryStore::corrupt_preference_reads` — a store returning
+another person's row *claiming opt-in* still suppresses.
+Suppression is a state of a created, receipted outbox entry,
+never a silent drop and never a send: the refusal is as
+inspectable as a delivery. Workspace at the time of the run:
+59/59 tests green, fmt + clippy clean. Conversion receipts:
+`p6-001`…`p6-005`; commits `622b964`, `652a076`, `648a9c4`,
+`eda28e8`, `8780951`, `85d051c`, `1ec142e`. Honest boundary:
+actual delivery (SMTP/push) is deployment machinery — a
+worker delivers Pending entries and reports back through
+`MarkDelivered`/`MarkFailed`; a worker that sends without
+owning an entry, or ignores a report refusal, violates an
+adapter contract this phase cannot test. The core proves
+the consent question, the state machine, and that no other
+queue path exists.
+
+STATE: PROVEN
 
 ---
 
