@@ -11,6 +11,7 @@ pub mod capability;
 pub mod command;
 pub mod domain;
 pub mod events;
+pub mod forms;
 pub mod id;
 pub mod identity;
 pub mod kernel;
@@ -34,11 +35,18 @@ pub use events::{
     expand, occurrence_id, Event, Place, Reservation, ReservationState, Schedule,
     ScheduleOccurrence, MAX_OCCURRENCES,
 };
+pub use forms::{
+    file_access_permitted, form_revision_id, validate_answers, Answer, AnswerValue, FieldKind,
+    FileAccessGrant, FileAttachment, FileGrantState, FileReference, FileVisibility,
+    FormDefinition, FormFieldDefinition, FormRevision, ReviewDecision, Submission,
+    SubmissionState,
+};
 pub use id::{
-    AssignmentId, DependencyId, EventId, InventoryObservationId, MembershipId, MilestoneId,
-    OccurrenceId, OrganizationId, PersonId, PlaceId, ProjectId, ReservationId,
-    ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId, Revision, RoleId,
-    ScheduleId, TenantId, WorkOrderId,
+    AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
+    FormRevisionId, InventoryObservationId, MembershipId, MilestoneId, OccurrenceId,
+    OrganizationId, PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId,
+    ResourceId, ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId,
+    TenantId, WorkOrderId,
 };
 pub use identity::{AuthenticatedPrincipal, IdentityAssurance, IdentityBinding, Person};
 pub use kernel::{BindError, Kernel};
@@ -53,6 +61,6 @@ pub use resources::{
 pub use store::Repository;
 pub use tenant::{RoleDefinition, Tenant, TenantBoundary, TenantConfiguration, TenantContext};
 pub use verdict::{
-    AuthorizationVerdict, BoundaryViolation, DenyReason, ExecutionOutcome, RevisionConflict,
-    UnknownReason,
+    AuthorizationVerdict, BoundaryViolation, DenyReason, ExecutionOutcome, ReadOutcome,
+    RevisionConflict, UnknownReason,
 };

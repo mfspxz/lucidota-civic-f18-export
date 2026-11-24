@@ -54,6 +54,11 @@ id_type!(ResourceNeedId);
 id_type!(ResourceOfferId);
 id_type!(ResourceCommitmentId);
 id_type!(InventoryObservationId);
+id_type!(FormDefinitionId);
+id_type!(FormRevisionId);
+id_type!(SubmissionId);
+id_type!(FileReferenceId);
+id_type!(FileGrantId);
 
 /// Revision of a tenant-scoped entity. Starts at 1 on creation and
 /// increments by exactly 1 per committed mutation. Every mutation
