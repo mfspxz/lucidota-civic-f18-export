@@ -31,8 +31,14 @@ use crate::forms::{
     FileAttachment, FileGrantState, FileReference, FileVisibility, FormDefinition, FormRevision,
     ReviewDecision, Submission, SubmissionState,
 };
-use crate::id::{FileReferenceId, PersonId, Revision, RoleId, SubmissionId, TenantId};
+use crate::id::{
+    FileReferenceId, MessageId, PersonId, Revision, RoleId, SubmissionId, TenantId,
+};
 use crate::identity::AuthenticatedPrincipal;
+use crate::messaging::{
+    delivery_decision, Message, NotificationPreference, OutboxEntry, OutboxState,
+    SuppressionDecision, SuppressionReason,
+};
 use crate::policy::PolicyOutcome;
 use crate::receipt::{Receipt, ReceiptDraft, ReceiptEvent};
 use crate::resources::{
@@ -300,6 +306,95 @@ impl<S: Repository> Kernel<S> {
         } else {
             ReadOutcome::Denied(DenyReason::MissingCapability {
                 action: "submission.review".to_string(),
+            })
+        }
+    }
+
+    /// The message-privacy question (Phase 6): may this
+    /// principal read this message's content?
+    ///
+    /// Exactly three yeses exist: the sender, a named
+    /// recipient, and a principal holding the tenant's
+    /// `message.moderate` capability (a moderator reads what
+    /// they may moderate). Everyone else — authenticated,
+    /// capable in other respects, a fellow member of the same
+    /// tenant — receives a typed `MissingCapability` denial.
+    /// Not an empty result: "you may not see this" and "there
+    /// is nothing to see" are different facts (the Phase 5
+    /// rule, applied to content people wrote to each other).
+    ///
+    /// The capability predicate is read-shaped, as in
+    /// `submission_answers`: a ReadOnly moderation capability
+    /// authorises this read; no command requires
+    /// `message.moderate`, so the mutation-shaped `permits`
+    /// never sees it.
+    pub fn message_content(
+        &self,
+        tenant: &TenantId,
+        message: &MessageId,
+        principal: Option<&AuthenticatedPrincipal>,
+        now: i64,
+    ) -> ReadOutcome<Message> {
+        let principal = match self.read_context(tenant, principal) {
+            Ok(p) => p,
+            Err(e) => return e.into_outcome(),
+        };
+        let entity = match self.store.get_message(tenant, message) {
+            Ok(Some(m)) => m,
+            Ok(None) => match self.store.locate_message(message) {
+                Ok(Some(other)) => {
+                    return ReadOutcome::BoundaryViolation(BoundaryViolation {
+                        entity: format!("message {message}"),
+                        entity_tenant: other,
+                        context_tenant: tenant.clone(),
+                    })
+                }
+                Ok(None) => {
+                    return ReadOutcome::Denied(DenyReason::NotFound {
+                        entity: format!("message {message}"),
+                    })
+                }
+                Err(e) => {
+                    return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+                }
+            },
+            Err(e) => {
+                return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        };
+        if principal.person_id == entity.sender || entity.recipients.contains(&principal.person_id)
+        {
+            return ReadOutcome::Granted(entity);
+        }
+        let effective = match self.effective_capabilities(tenant, &principal.person_id) {
+            Ok(c) => c,
+            Err(e) => {
+                return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        };
+        let permitted = effective.iter().any(|c| {
+            c.action == "message.moderate"
+                && c.object_type == "Message"
+                && c.tenant_scope == *tenant
+                && c.expiry.is_none_or(|e| now < e)
+                && match &c.object_scope {
+                    ObjectScope::Any => true,
+                    ObjectScope::Specific(id) => id == message.as_str(),
+                }
+                && match &c.subject_scope {
+                    SubjectScope::Any => true,
+                    // SelfOnly reaches only the principal's own
+                    // messages — and the participant cases
+                    // returned above, so here it permits nothing.
+                    SubjectScope::SelfOnly => false,
+                    SubjectScope::SpecificPerson(p) => principal.person_id == *p,
+                }
+        });
+        if permitted {
+            ReadOutcome::Granted(entity)
+        } else {
+            ReadOutcome::Denied(DenyReason::MissingCapability {
+                action: "message.moderate".to_string(),
             })
         }
     }
@@ -2838,6 +2933,415 @@ impl<S: Repository> Kernel<S> {
                     &detail,
                 )
             }
+            Command::SendMessage {
+                message,
+                sender,
+                recipients,
+                subject,
+                body,
+                ..
+            } => {
+                let _s: crate::identity::Person = load!(
+                    self.store.get_person(tenant_id, sender),
+                    self.store.locate_person(sender),
+                    format!("person {sender}")
+                );
+                for recipient in recipients {
+                    let _r: crate::identity::Person = load!(
+                        self.store.get_person(tenant_id, recipient),
+                        self.store.locate_person(recipient),
+                        format!("person {recipient}")
+                    );
+                }
+                if let Ok(Some(_)) = self.store.get_message(tenant_id, message) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("message {message}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = Message {
+                    id: message.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    sender: sender.clone(),
+                    recipients: recipients.clone(),
+                    subject: subject.clone(),
+                    body: body.clone(),
+                    sent_at: now,
+                };
+                if let Err(e) = self.store.commit_message(None, entity) {
+                    return self.map_store_error(e, "message");
+                }
+                let to = recipients
+                    .iter()
+                    .map(|r| r.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                self.executed(
+                    ReceiptEvent::MessageSent,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    message.as_str(),
+                    1,
+                    now,
+                    &format!("from={sender} to={to}"),
+                )
+            }
+            Command::SetNotificationPreference {
+                preference,
+                person,
+                channel,
+                category,
+                opted_in,
+                expected_revision,
+                ..
+            } => {
+                let _p: crate::identity::Person = load!(
+                    self.store.get_person(tenant_id, person),
+                    self.store.locate_person(person),
+                    format!("person {person}")
+                );
+                match expected_revision {
+                    None => {
+                        // First record for this triple: no
+                        // preference may already exist under
+                        // any id, and the named id must be
+                        // unused. Consent has exactly one
+                        // current record per triple.
+                        match self.store.preference_for(tenant_id, person, *channel, category) {
+                            Ok(Some(existing)) => {
+                                return self.deny_receipted(
+                                    tenant_id,
+                                    Some(principal),
+                                    cmd,
+                                    DenyReason::AlreadyExists {
+                                        entity: format!(
+                                            "notification preference {} for person {person} \
+                                             channel {channel:?} category {category}",
+                                            existing.id
+                                        ),
+                                    },
+                                    now,
+                                )
+                            }
+                            Ok(None) => {}
+                            Err(e) => return self.unknown_store(e),
+                        }
+                        if let Ok(Some(_)) = self.store.get_preference(tenant_id, preference) {
+                            return self.deny_receipted(
+                                tenant_id,
+                                Some(principal),
+                                cmd,
+                                DenyReason::AlreadyExists {
+                                    entity: format!("notification preference {preference}"),
+                                },
+                                now,
+                            );
+                        }
+                        let entity = NotificationPreference {
+                            id: preference.clone(),
+                            tenant: tenant_id.clone(),
+                            revision: Revision::initial(),
+                            person: person.clone(),
+                            channel: *channel,
+                            category: category.clone(),
+                            opted_in: *opted_in,
+                            updated_at: now,
+                        };
+                        if let Err(e) = self.store.commit_preference(None, entity) {
+                            return self.map_store_error(e, "notification preference");
+                        }
+                        self.executed(
+                            ReceiptEvent::NotificationPreferenceSet,
+                            tenant_id,
+                            principal,
+                            cmd,
+                            preference.as_str(),
+                            1,
+                            now,
+                            &format!(
+                                "person={person} channel={channel:?} category={category} \
+                                 opted_in={opted_in}"
+                            ),
+                        )
+                    }
+                    Some(expected) => {
+                        let mut p: NotificationPreference = load!(
+                            self.store.get_preference(tenant_id, preference),
+                            self.store.locate_preference(preference),
+                            format!("notification preference {preference}")
+                        );
+                        // The id names the record; the command
+                        // restates its triple. A disagreement
+                        // means the command is about a different
+                        // preference than the one it names —
+                        // refuse it as malformed, do not guess
+                        // which half to believe.
+                        if p.person != *person || p.channel != *channel || p.category != *category
+                        {
+                            return self.deny_receipted(
+                                tenant_id,
+                                Some(principal),
+                                cmd,
+                                DenyReason::SchemaInvalid(format!(
+                                    "preference {preference} records person {} channel {:?} \
+                                     category {}, not person {person} channel {channel:?} \
+                                     category {category}",
+                                    p.person, p.channel, p.category
+                                )),
+                                now,
+                            );
+                        }
+                        if p.revision != *expected {
+                            return ExecutionOutcome::Conflict(RevisionConflict {
+                                entity: format!("notification preference {preference}"),
+                                expected: expected.0,
+                                actual: p.revision.0,
+                            });
+                        }
+                        p.opted_in = *opted_in;
+                        p.updated_at = now;
+                        p.revision = p.revision.next();
+                        let new_rev = p.revision.0;
+                        if let Err(e) =
+                            self.store.commit_preference(Some(*expected), p)
+                        {
+                            return self.map_store_error(e, "notification preference");
+                        }
+                        self.executed(
+                            ReceiptEvent::NotificationPreferenceSet,
+                            tenant_id,
+                            principal,
+                            cmd,
+                            preference.as_str(),
+                            new_rev,
+                            now,
+                            &format!(
+                                "person={person} channel={channel:?} category={category} \
+                                 opted_in={opted_in}"
+                            ),
+                        )
+                    }
+                }
+            }
+            Command::QueueNotification {
+                entry,
+                recipient,
+                channel,
+                category,
+                class,
+                subject,
+                body,
+                related_message,
+                ..
+            } => {
+                let _r: crate::identity::Person = load!(
+                    self.store.get_person(tenant_id, recipient),
+                    self.store.locate_person(recipient),
+                    format!("person {recipient}")
+                );
+                if let Some(m) = related_message {
+                    let _m: Message = load!(
+                        self.store.get_message(tenant_id, m),
+                        self.store.locate_message(m),
+                        format!("message {m}")
+                    );
+                }
+                if let Ok(Some(_)) = self.store.get_outbox_entry(tenant_id, entry) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("outbox entry {entry}"),
+                        },
+                        now,
+                    );
+                }
+                // THE consent question (ST-05). The kernel
+                // reads the preference from committed state,
+                // inside this transaction — the command carries
+                // no observation of it. A read failure is not
+                // an error of this command and not a default:
+                // it is an input to the decision, and the
+                // decision it produces is Suppress, with the
+                // Unknown recorded on the entry and on the
+                // receipt. The entry is created either way —
+                // suppressed entries are the inspectable
+                // record that the question was asked and
+                // answered closed.
+                let decision = match self
+                    .store
+                    .preference_for(tenant_id, recipient, *channel, category)
+                {
+                    Ok(pref) => delivery_decision(
+                        tenant_id,
+                        recipient,
+                        *channel,
+                        category,
+                        *class,
+                        pref.as_ref(),
+                    ),
+                    Err(e) => SuppressionDecision::Suppress(SuppressionReason::PreferenceUnknown(
+                        format!("preference read failed: {e:?}"),
+                    )),
+                };
+                let (state, decision_detail) = match &decision {
+                    SuppressionDecision::Send => (OutboxState::Pending, "pending".to_string()),
+                    SuppressionDecision::Suppress(reason) => (
+                        OutboxState::Suppressed(reason.clone()),
+                        format!("suppressed:{reason:?}"),
+                    ),
+                };
+                let entity = OutboxEntry {
+                    id: entry.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    recipient: recipient.clone(),
+                    channel: *channel,
+                    category: category.clone(),
+                    class: *class,
+                    subject: subject.clone(),
+                    body: body.clone(),
+                    related_message: related_message.clone(),
+                    state,
+                    queued_by: principal.person_id.clone(),
+                    queued_at: now,
+                };
+                if let Err(e) = self.store.commit_outbox_entry(None, entity) {
+                    return self.map_store_error(e, "outbox entry");
+                }
+                self.executed(
+                    ReceiptEvent::NotificationQueued,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    entry.as_str(),
+                    1,
+                    now,
+                    &format!(
+                        "to={recipient} channel={channel:?} category={category} \
+                         class={class:?} decision={decision_detail}"
+                    ),
+                )
+            }
+            Command::MarkDelivered {
+                entry,
+                expected_revision,
+                ..
+            } => {
+                let mut e: OutboxEntry = load!(
+                    self.store.get_outbox_entry(tenant_id, entry),
+                    self.store.locate_outbox_entry(entry),
+                    format!("outbox entry {entry}")
+                );
+                subject_check!(Some(&e.recipient));
+                if e.state != OutboxState::Pending {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("outbox entry {entry}"),
+                            detail: format!(
+                                "state {:?} is not Pending; only a pending entry can be \
+                                 reported delivered",
+                                e.state
+                            ),
+                        },
+                        now,
+                    );
+                }
+                if e.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("outbox entry {entry}"),
+                        expected: expected_revision.0,
+                        actual: e.revision.0,
+                    });
+                }
+                e.state = OutboxState::Sent;
+                e.revision = e.revision.next();
+                let new_rev = e.revision.0;
+                let detail = format!(
+                    "to={} channel={:?} category={}",
+                    e.recipient, e.channel, e.category
+                );
+                if let Err(e2) = self.store.commit_outbox_entry(Some(*expected_revision), e) {
+                    return self.map_store_error(e2, "outbox entry");
+                }
+                self.executed(
+                    ReceiptEvent::NotificationDelivered,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    entry.as_str(),
+                    new_rev,
+                    now,
+                    &detail,
+                )
+            }
+            Command::MarkFailed {
+                entry,
+                reason,
+                expected_revision,
+                ..
+            } => {
+                let mut e: OutboxEntry = load!(
+                    self.store.get_outbox_entry(tenant_id, entry),
+                    self.store.locate_outbox_entry(entry),
+                    format!("outbox entry {entry}")
+                );
+                subject_check!(Some(&e.recipient));
+                if e.state != OutboxState::Pending {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("outbox entry {entry}"),
+                            detail: format!(
+                                "state {:?} is not Pending; only a pending entry can be \
+                                 reported failed",
+                                e.state
+                            ),
+                        },
+                        now,
+                    );
+                }
+                if e.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("outbox entry {entry}"),
+                        expected: expected_revision.0,
+                        actual: e.revision.0,
+                    });
+                }
+                e.state = OutboxState::Failed(reason.clone());
+                e.revision = e.revision.next();
+                let new_rev = e.revision.0;
+                let detail = format!(
+                    "to={} channel={:?} category={} reason={reason}",
+                    e.recipient, e.channel, e.category
+                );
+                if let Err(e2) = self.store.commit_outbox_entry(Some(*expected_revision), e) {
+                    return self.map_store_error(e2, "outbox entry");
+                }
+                self.executed(
+                    ReceiptEvent::NotificationFailed,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    entry.as_str(),
+                    new_rev,
+                    now,
+                    &detail,
+                )
+            }
             Command::CreateTenant { .. } => {
                 unreachable!("CreateTenant handled by its own path")
             }
@@ -3032,6 +3536,11 @@ fn command_object_id(cmd: &Command) -> String {
         Command::AttachFile { file, .. } => file.to_string(),
         Command::GrantFileAccess { file, .. } => file.to_string(),
         Command::RevokeFileAccess { grant, .. } => grant.to_string(),
+        Command::SendMessage { message, .. } => message.to_string(),
+        Command::SetNotificationPreference { preference, .. } => preference.to_string(),
+        Command::QueueNotification { entry, .. } => entry.to_string(),
+        Command::MarkDelivered { entry, .. } => entry.to_string(),
+        Command::MarkFailed { entry, .. } => entry.to_string(),
     }
 }
 
@@ -3073,6 +3582,13 @@ fn command_carried_subject(cmd: &Command) -> Option<&PersonId> {
         Command::RecordObservation { person, .. } => Some(person),
         Command::SubmitForm { person, .. } => Some(person),
         Command::AttachFile { owner, .. } => Some(owner),
+        Command::SendMessage { sender, .. } => Some(sender),
+        Command::SetNotificationPreference { person, .. } => Some(person),
+        Command::QueueNotification { recipient, .. } => Some(recipient),
+        // MarkDelivered / MarkFailed carry no subject on their
+        // face: their subject (the entry's recipient) lives in
+        // state and is checked in the kernel-authorization
+        // stage.
         // ReviewSubmission and GrantFileAccess/RevokeFileAccess
         // carry no subject on their face: their subjects (the
         // submitter, the file's owner) live in state and are
