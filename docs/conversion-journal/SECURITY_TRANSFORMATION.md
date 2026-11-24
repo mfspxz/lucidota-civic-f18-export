@@ -3,11 +3,13 @@
 Mission §30 register for Civic OS. One entry per source failure found in
 the Phase 0 security autopsy (`003-security-autopsy.md`, findings F-01…
 F-10). STATE discipline: an entry is PROVEN only when its named test
-exists and passes against the Civic OS core. No Civic OS code exists
-yet, so **every entry below is STATE: UNKNOWN** — the invariant is
-specified, not proven. Source-side fixes (where the reference app
-already repaired itself) are noted as such and do not change the
-target state.
+exists and passes against the Civic OS core. At Phase 0 no Civic OS
+code existed and every entry was UNKNOWN. **Phase 1 update
+(2026-11-24): ST-01, ST-02, ST-06, ST-07, ST-09 are now PROVEN** —
+each carries a PHASE 1 EVIDENCE block naming its passing test.
+ST-03, ST-04, ST-05, ST-08 remain UNKNOWN (later phases).
+Source-side fixes (where the reference app already repaired
+itself) are noted as such and do not change the target state.
 
 ---
 
@@ -42,7 +44,16 @@ and leave the store byte-identical.
 RECEIPT
 conversion-ledger `secaut-002`; autopsy F-01.
 
-STATE: UNKNOWN
+PHASE 1 EVIDENCE (2026-11-24): `missing_tenant_never_mutates()`
+passes (crates/civic-store/tests/hostile.rs): absent context ->
+Deny(MissingTenant), context/command disagreement ->
+Deny(AmbiguousTenant), agreed-but-nonexistent tenant ->
+Deny(UnknownTenant), CreateTenant absent/ambiguous -> Deny, and
+the store digest is byte-identical after every attempt. Receipt
+p1-010. The header note above ("every entry is UNKNOWN") is
+superseded for this entry by this state.
+
+STATE: PROVEN
 
 ---
 
@@ -79,7 +90,15 @@ command may execute.
 RECEIPT
 conversion-ledger `secaut-003`; autopsy F-02.
 
-STATE: UNKNOWN
+PHASE 1 EVIDENCE (2026-11-24): `unfenced_storage_never_binds()`
+passes: Kernel::bind refuses StoreCapabilities{tenant_fenced:
+false} with BindError::UnfencedStorage and {revision_checked_
+commits: false} with BindError::RevisionsNotChecked. Proven at
+the bind/advertisement surface — the only storage surface Phase 1
+has; no code path widens authority when configuration is absent.
+Receipt p1-011.
+
+STATE: PROVEN
 
 ---
 
@@ -229,7 +248,15 @@ and the first writer's state survives intact.
 RECEIPT
 conversion-ledger `secaut-007`; autopsy F-06.
 
-STATE: UNKNOWN
+PHASE 1 EVIDENCE (2026-11-24): `stale_write_never_wins()`
+passes: a stale AssignRole (expected 7, actual 1) returns a typed
+Conflict and the membership is untouched; the fresh write
+succeeds and the previously fresh revision then conflicts. There
+is no whole-document save path in the core — every mutation is a
+typed command committed against an expected revision.
+Receipt p1-012.
+
+STATE: PROVEN
 
 ---
 
@@ -267,7 +294,16 @@ test, adopted verbatim.)
 RECEIPT
 conversion-ledger `secaut-008`; autopsy F-07.
 
-STATE: UNKNOWN
+PHASE 1 EVIDENCE (2026-11-24): `unknown_scope_never_mutates()`
+passes in its scope-confusion form: scope is typed data inside
+the Capability (TenantId, ObjectScope enum, expiry), never a
+string parsed at the point of use. A capability scoped to tenant
+A / object wo-1 does not permit in tenant B, nor object wo-2,
+nor after expiry, nor as ReadOnly; the operator's tenant.create
+grant for one tenant does not leak into creating another.
+Receipt p1-013.
+
+STATE: PROVEN
 
 ---
 
@@ -347,4 +383,11 @@ RECEIPT
 conversion-ledger `secaut-010`; autopsy F-09. (Guest principal's
 exact source-side capabilities: UNKNOWN, `lib/demo.ts` not read.)
 
-STATE: UNKNOWN
+PHASE 1 EVIDENCE (2026-11-24): `no_config_value_mints_a_principal()`
+passes: a tenant created with settings {demo: true,
+guest_organizer_entry: true} still denies unauthenticated
+mutation with Deny(Unauthenticated), and a grant-store audit
+shows only deployment-bootstrap and tenant-bootstrap issuers —
+configuration issued nothing. Receipt p1-014.
+
+STATE: PROVEN
