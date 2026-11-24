@@ -16,7 +16,9 @@
 //! No stage may be bypassed, by any client, automation, or admin
 //! (§24, §29). `Unknown` at any stage means no mutation.
 
-use crate::capability::{Capability, CapabilityGrant, CapabilityRequest, MembershipState};
+use crate::capability::{
+    Capability, CapabilityGrant, CapabilityRequest, MembershipState, ObjectScope, SubjectScope,
+};
 use crate::command::{object_type_for_action, Command, Request};
 use crate::domain::{
     Assignment, AssignmentState, Dependency, Milestone, MilestoneState, WorkOrder, WorkOrderState,
@@ -24,7 +26,12 @@ use crate::domain::{
 use crate::events::{
     expand, Event, Place, Reservation, ReservationState, Schedule, ScheduleOccurrence,
 };
-use crate::id::{PersonId, Revision, RoleId, TenantId};
+use crate::forms::{
+    file_access_permitted, form_revision_id, validate_answers, AnswerValue, FileAccessGrant,
+    FileAttachment, FileGrantState, FileReference, FileVisibility, FormDefinition, FormRevision,
+    ReviewDecision, Submission, SubmissionState,
+};
+use crate::id::{FileReferenceId, PersonId, Revision, RoleId, SubmissionId, TenantId};
 use crate::identity::AuthenticatedPrincipal;
 use crate::policy::PolicyOutcome;
 use crate::receipt::{Receipt, ReceiptDraft, ReceiptEvent};
@@ -35,7 +42,7 @@ use crate::resources::{
 use crate::store::{Repository, StoreError};
 use crate::tenant::{RoleDefinition, Tenant};
 use crate::verdict::{
-    BoundaryViolation, DenyReason, ExecutionOutcome, RevisionConflict, UnknownReason,
+    BoundaryViolation, DenyReason, ExecutionOutcome, ReadOutcome, RevisionConflict, UnknownReason,
 };
 use organelle_manifest::MutationClass;
 use std::collections::BTreeSet;
@@ -48,6 +55,25 @@ pub enum BindError {
     RevisionsNotChecked,
     /// Bootstrap grants could not be recorded.
     StoreUnavailable(String),
+}
+
+/// A failed read precondition, before any payload exists: the
+/// failure half of a [`ReadOutcome`], kept separate so it can
+/// be re-typed to whatever payload the question would have
+/// granted. Reads never produce a boundary violation at this
+/// stage — no entity has been named yet.
+enum ReadDeny {
+    Denied(DenyReason),
+    Unknown(UnknownReason),
+}
+
+impl ReadDeny {
+    fn into_outcome<T>(self) -> ReadOutcome<T> {
+        match self {
+            ReadDeny::Denied(r) => ReadOutcome::Denied(r),
+            ReadDeny::Unknown(r) => ReadOutcome::Unknown(r),
+        }
+    }
 }
 
 pub struct Kernel<S: Repository> {
@@ -100,6 +126,182 @@ impl<S: Repository> Kernel<S> {
             .into_iter()
             .filter(|r| &r.tenant == tenant)
             .collect())
+    }
+
+    /// Resolve the tenant + principal preconditions shared by
+    /// the read questions below. Reads receipt nothing, so a
+    /// failure here is returned, not chained — but the verdicts
+    /// are the same typed ones the mutation pipeline produces.
+    fn read_context(
+        &self,
+        tenant: &TenantId,
+        principal: Option<&AuthenticatedPrincipal>,
+    ) -> Result<AuthenticatedPrincipal, ReadDeny> {
+        match self.store.get_tenant(tenant) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(ReadDeny::Denied(DenyReason::UnknownTenant)),
+            Err(e) => {
+                return Err(ReadDeny::Unknown(UnknownReason::StoreUnavailable(
+                    format!("{e:?}"),
+                )))
+            }
+        }
+        let principal = match principal {
+            None => return Err(ReadDeny::Denied(DenyReason::Unauthenticated)),
+            Some(p) => p.clone(),
+        };
+        if let Some(bound) = &principal.bound_tenant {
+            if bound != tenant {
+                return Err(ReadDeny::Denied(DenyReason::PrincipalBoundElsewhere));
+            }
+        }
+        Ok(principal)
+    }
+
+    /// The file-access question (Phase 5, ST-04): may this
+    /// principal use this private file reference?
+    ///
+    /// Answered from ownership and the grant record alone —
+    /// there is no URL to fetch, no public-read path, and no
+    /// ambient authority in the API: a client holding only the
+    /// reference's *id* holds nothing usable. Fail-closed
+    /// throughout: an unreadable grant record is `Unknown`,
+    /// and `Unknown` grants nothing (§23). The storage adapter
+    /// serves bytes, if at all, only behind a `Granted` here.
+    pub fn file_access(
+        &self,
+        tenant: &TenantId,
+        file: &FileReferenceId,
+        principal: Option<&AuthenticatedPrincipal>,
+    ) -> ReadOutcome<FileReference> {
+        let principal = match self.read_context(tenant, principal) {
+            Ok(p) => p,
+            Err(e) => return e.into_outcome(),
+        };
+        let reference = match self.store.get_file_reference(tenant, file) {
+            Ok(Some(r)) => r,
+            Ok(None) => match self.store.locate_file_reference(file) {
+                Ok(Some(other)) => {
+                    return ReadOutcome::BoundaryViolation(BoundaryViolation {
+                        entity: format!("file {file}"),
+                        entity_tenant: other,
+                        context_tenant: tenant.clone(),
+                    })
+                }
+                Ok(None) => {
+                    return ReadOutcome::Denied(DenyReason::NotFound {
+                        entity: format!("file {file}"),
+                    })
+                }
+                Err(e) => {
+                    return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+                }
+            },
+            Err(e) => {
+                return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        };
+        let grants = match self.store.grants_for_file(tenant, file) {
+            Ok(g) => g,
+            Err(e) => {
+                return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        };
+        if file_access_permitted(&reference, &grants, &principal.person_id) {
+            ReadOutcome::Granted(reference)
+        } else {
+            ReadOutcome::Denied(DenyReason::FileAccessDenied {
+                entity: format!("file {file}"),
+            })
+        }
+    }
+
+    /// The submission-privacy question (Phase 5): may this
+    /// principal read this submission's answers?
+    ///
+    /// Exactly two yeses exist: the submitter, and a principal
+    /// holding the tenant's `submission.review` capability (a
+    /// reviewer reads what they may review). Everyone else —
+    /// authenticated, capable in other respects, a fellow
+    /// member of the same tenant — receives a typed
+    /// `MissingCapability` denial. Not an empty result: "you
+    /// may not see this" and "there is nothing to see" are
+    /// different facts, and conflating them is how private
+    /// answers leak through list endpoints.
+    ///
+    /// The capability predicate here is read-shaped, unlike
+    /// `Capability::permits`: a ReadOnly review capability
+    /// authorises this read while never authorising the
+    /// `ReviewSubmission` mutation, which the pipeline's own
+    /// `permits` check continues to refuse it.
+    pub fn submission_answers(
+        &self,
+        tenant: &TenantId,
+        submission: &SubmissionId,
+        principal: Option<&AuthenticatedPrincipal>,
+        now: i64,
+    ) -> ReadOutcome<Submission> {
+        let principal = match self.read_context(tenant, principal) {
+            Ok(p) => p,
+            Err(e) => return e.into_outcome(),
+        };
+        let entity = match self.store.get_submission(tenant, submission) {
+            Ok(Some(s)) => s,
+            Ok(None) => match self.store.locate_submission(submission) {
+                Ok(Some(other)) => {
+                    return ReadOutcome::BoundaryViolation(BoundaryViolation {
+                        entity: format!("submission {submission}"),
+                        entity_tenant: other,
+                        context_tenant: tenant.clone(),
+                    })
+                }
+                Ok(None) => {
+                    return ReadOutcome::Denied(DenyReason::NotFound {
+                        entity: format!("submission {submission}"),
+                    })
+                }
+                Err(e) => {
+                    return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+                }
+            },
+            Err(e) => {
+                return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        };
+        if principal.person_id == entity.submitted_by {
+            return ReadOutcome::Granted(entity);
+        }
+        let effective = match self.effective_capabilities(tenant, &principal.person_id) {
+            Ok(c) => c,
+            Err(e) => {
+                return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        };
+        let permitted = effective.iter().any(|c| {
+            c.action == "submission.review"
+                && c.object_type == "Submission"
+                && c.tenant_scope == *tenant
+                && c.expiry.is_none_or(|e| now < e)
+                && match &c.object_scope {
+                    ObjectScope::Any => true,
+                    ObjectScope::Specific(id) => id == submission.as_str(),
+                }
+                && match &c.subject_scope {
+                    SubjectScope::Any => true,
+                    // SelfOnly reaches only the principal's own
+                    // submissions — and the submitter case
+                    // returned above, so here it permits nothing.
+                    SubjectScope::SelfOnly => false,
+                    SubjectScope::SpecificPerson(p) => principal.person_id == *p,
+                }
+        });
+        if permitted {
+            ReadOutcome::Granted(entity)
+        } else {
+            ReadOutcome::Denied(DenyReason::MissingCapability {
+                action: "submission.review".to_string(),
+            })
+        }
     }
 
     /// Execute one typed command through the pipeline.
@@ -2147,6 +2349,495 @@ impl<S: Repository> Kernel<S> {
                     &format!("resource={resource} quantity={quantity} by={person}"),
                 )
             }
+            Command::DefineForm {
+                form,
+                name,
+                fields,
+                expected_revision,
+                ..
+            } => {
+                match expected_revision {
+                    None => {
+                        if let Ok(Some(_)) = self.store.get_form(tenant_id, form) {
+                            return self.deny_receipted(
+                                tenant_id,
+                                Some(principal),
+                                cmd,
+                                DenyReason::AlreadyExists {
+                                    entity: format!("form {form}"),
+                                },
+                                now,
+                            );
+                        }
+                        // Mint the schema before the definition
+                        // points at it: a definition whose
+                        // current revision is missing would be a
+                        // form nothing can answer, while an
+                        // orphaned FormRevision is inert data no
+                        // read path reaches (every read goes
+                        // through the definition).
+                        let revision = FormRevision {
+                            id: form_revision_id(form, 1),
+                            tenant: tenant_id.clone(),
+                            revision: Revision::initial(),
+                            form: form.clone(),
+                            form_revision: 1,
+                            fields: fields.clone(),
+                        };
+                        if let Err(e) = self.store.commit_form_revision(None, revision) {
+                            return self.map_store_error(e, "form revision");
+                        }
+                        let entity = FormDefinition {
+                            id: form.clone(),
+                            tenant: tenant_id.clone(),
+                            revision: Revision::initial(),
+                            name: name.clone(),
+                            current_revision: 1,
+                        };
+                        if let Err(e) = self.store.commit_form(None, entity) {
+                            return self.map_store_error(e, "form");
+                        }
+                        self.executed(
+                            ReceiptEvent::FormDefined,
+                            tenant_id,
+                            principal,
+                            cmd,
+                            form.as_str(),
+                            1,
+                            now,
+                            &format!("form_revision=1 fields={}", fields.len()),
+                        )
+                    }
+                    Some(expected) => {
+                        let mut def: FormDefinition = load!(
+                            self.store.get_form(tenant_id, form),
+                            self.store.locate_form(form),
+                            format!("form {form}")
+                        );
+                        if def.revision != *expected {
+                            return ExecutionOutcome::Conflict(RevisionConflict {
+                                entity: format!("form {form}"),
+                                expected: expected.0,
+                                actual: def.revision.0,
+                            });
+                        }
+                        let n = def.current_revision + 1;
+                        let revision = FormRevision {
+                            id: form_revision_id(form, n),
+                            tenant: tenant_id.clone(),
+                            revision: Revision::initial(),
+                            form: form.clone(),
+                            form_revision: n,
+                            fields: fields.clone(),
+                        };
+                        if let Err(e) = self.store.commit_form_revision(None, revision) {
+                            return self.map_store_error(e, "form revision");
+                        }
+                        def.name = name.clone();
+                        def.current_revision = n;
+                        def.revision = def.revision.next();
+                        let new_rev = def.revision.0;
+                        if let Err(e) = self.store.commit_form(Some(*expected), def) {
+                            return self.map_store_error(e, "form");
+                        }
+                        self.executed(
+                            ReceiptEvent::FormDefined,
+                            tenant_id,
+                            principal,
+                            cmd,
+                            form.as_str(),
+                            new_rev,
+                            now,
+                            &format!("form_revision={n} fields={}", fields.len()),
+                        )
+                    }
+                }
+            }
+            Command::SubmitForm {
+                submission,
+                form,
+                answers,
+                person,
+                ..
+            } => {
+                let def: FormDefinition = load!(
+                    self.store.get_form(tenant_id, form),
+                    self.store.locate_form(form),
+                    format!("form {form}")
+                );
+                let _p: crate::identity::Person = load!(
+                    self.store.get_person(tenant_id, person),
+                    self.store.locate_person(person),
+                    format!("person {person}")
+                );
+                if let Ok(Some(_)) = self.store.get_submission(tenant_id, submission) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("submission {submission}"),
+                        },
+                        now,
+                    );
+                }
+                // The submission pins the form's CURRENT
+                // definition revision, and the answers are
+                // validated against exactly that revision's
+                // fields. A missing revision record is a store
+                // inconsistency, not a client error: Unknown,
+                // and Unknown does not mutate.
+                let pinned = def.current_revision;
+                let revision = match self
+                    .store
+                    .get_form_revision(tenant_id, &form_revision_id(form, pinned))
+                {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
+                        return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(
+                            format!("form {form} revision {pinned} missing"),
+                        ))
+                    }
+                    Err(e) => return self.unknown_store(e),
+                };
+                if let Err(detail) = validate_answers(&revision, answers) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::SchemaInvalid(detail),
+                        now,
+                    );
+                }
+                // A file answer files a document under the
+                // submitter's name, so the referenced file must
+                // be the submitter's own, bound to this
+                // submission or to the submitter. A grant to
+                // *read* someone else's file is not a basis to
+                // file it as your answer.
+                for answer in answers {
+                    if let AnswerValue::File(fid) = &answer.value {
+                        let reference: FileReference = load!(
+                            self.store.get_file_reference(tenant_id, fid),
+                            self.store.locate_file_reference(fid),
+                            format!("file {fid}")
+                        );
+                        if reference.owner != *person {
+                            return self.deny_receipted(
+                                tenant_id,
+                                Some(principal),
+                                cmd,
+                                DenyReason::FileAccessDenied {
+                                    entity: format!("file {fid}"),
+                                },
+                                now,
+                            );
+                        }
+                        let bound_ok = match &reference.attached_to {
+                            FileAttachment::Submission(s) => s == submission,
+                            FileAttachment::Person(p) => p == person,
+                        };
+                        if !bound_ok {
+                            return self.deny_receipted(
+                                tenant_id,
+                                Some(principal),
+                                cmd,
+                                DenyReason::InvalidState {
+                                    entity: format!("file {fid}"),
+                                    detail: "file is bound elsewhere; it cannot answer \
+                                             this submission"
+                                        .to_string(),
+                                },
+                                now,
+                            );
+                        }
+                    }
+                }
+                let entity = Submission {
+                    id: submission.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    form: form.clone(),
+                    form_revision: pinned,
+                    submitted_by: person.clone(),
+                    answers: answers.clone(),
+                    state: SubmissionState::Submitted,
+                    review_note: None,
+                    reviewed_by: None,
+                    submitted_at: now,
+                };
+                if let Err(e) = self.store.commit_submission(None, entity) {
+                    return self.map_store_error(e, "submission");
+                }
+                self.executed(
+                    ReceiptEvent::FormSubmitted,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    submission.as_str(),
+                    1,
+                    now,
+                    &format!("form={form} form_revision={pinned} by={person}"),
+                )
+            }
+            Command::ReviewSubmission {
+                submission,
+                decision,
+                reason,
+                expected_revision,
+                ..
+            } => {
+                let mut s: Submission = load!(
+                    self.store.get_submission(tenant_id, submission),
+                    self.store.locate_submission(submission),
+                    format!("submission {submission}")
+                );
+                subject_check!(Some(&s.submitted_by));
+                if s.state != SubmissionState::Submitted {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("submission {submission}"),
+                            detail: format!("state {:?} is not Submitted", s.state),
+                        },
+                        now,
+                    );
+                }
+                if s.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("submission {submission}"),
+                        expected: expected_revision.0,
+                        actual: s.revision.0,
+                    });
+                }
+                s.state = match decision {
+                    ReviewDecision::Accept => SubmissionState::Accepted,
+                    ReviewDecision::Decline => SubmissionState::Declined,
+                };
+                s.review_note = reason.clone();
+                s.reviewed_by = Some(principal.person_id.clone());
+                s.revision = s.revision.next();
+                let new_rev = s.revision.0;
+                if let Err(e) = self.store.commit_submission(Some(*expected_revision), s) {
+                    return self.map_store_error(e, "submission");
+                }
+                self.executed(
+                    ReceiptEvent::SubmissionReviewed,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    submission.as_str(),
+                    new_rev,
+                    now,
+                    &format!(
+                        "decision={decision:?}{}",
+                        match reason {
+                            Some(r) => format!(" reason={r}"),
+                            None => String::new(),
+                        }
+                    ),
+                )
+            }
+            Command::AttachFile {
+                file,
+                owner,
+                content_digest,
+                media_type,
+                size_bytes,
+                attached_to,
+                ..
+            } => {
+                let _p: crate::identity::Person = load!(
+                    self.store.get_person(tenant_id, owner),
+                    self.store.locate_person(owner),
+                    format!("person {owner}")
+                );
+                match attached_to {
+                    FileAttachment::Submission(s) => {
+                        let _s: Submission = load!(
+                            self.store.get_submission(tenant_id, s),
+                            self.store.locate_submission(s),
+                            format!("submission {s}")
+                        );
+                    }
+                    FileAttachment::Person(p) => {
+                        let _bp: crate::identity::Person = load!(
+                            self.store.get_person(tenant_id, p),
+                            self.store.locate_person(p),
+                            format!("person {p}")
+                        );
+                    }
+                }
+                if let Ok(Some(_)) = self.store.get_file_reference(tenant_id, file) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("file {file}"),
+                        },
+                        now,
+                    );
+                }
+                // The reference is all the core ever holds:
+                // owner, tenant, digest, binding. Visibility is
+                // not taken from the command — the type has one
+                // value, and this is it (ST-04).
+                let entity = FileReference {
+                    id: file.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    owner: owner.clone(),
+                    content_digest: content_digest.clone(),
+                    media_type: media_type.clone(),
+                    size_bytes: *size_bytes,
+                    visibility: FileVisibility::Private,
+                    attached_to: attached_to.clone(),
+                    attached_at: now,
+                };
+                if let Err(e) = self.store.commit_file_reference(None, entity) {
+                    return self.map_store_error(e, "file reference");
+                }
+                self.executed(
+                    ReceiptEvent::FileAttached,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    file.as_str(),
+                    1,
+                    now,
+                    &format!("owner={owner} digest={content_digest}"),
+                )
+            }
+            Command::GrantFileAccess {
+                grant,
+                file,
+                grantee,
+                ..
+            } => {
+                let reference: FileReference = load!(
+                    self.store.get_file_reference(tenant_id, file),
+                    self.store.locate_file_reference(file),
+                    format!("file {file}")
+                );
+                // Only the owner, or an any-subject holder of
+                // the grant capability, may give a file away:
+                // the subject of this command is the owner, and
+                // the check runs against them (the
+                // FulfilCommitment shape).
+                subject_check!(Some(&reference.owner));
+                let _g: crate::identity::Person = load!(
+                    self.store.get_person(tenant_id, grantee),
+                    self.store.locate_person(grantee),
+                    format!("person {grantee}")
+                );
+                if let Ok(Some(_)) = self.store.get_file_grant(tenant_id, grant) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("file grant {grant}"),
+                        },
+                        now,
+                    );
+                }
+                let existing = match self.store.grants_for_file(tenant_id, file) {
+                    Ok(g) => g,
+                    Err(e) => return self.unknown_store(e),
+                };
+                if existing
+                    .iter()
+                    .any(|g| g.grantee == *grantee && g.state == FileGrantState::Active)
+                {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("active file grant for {grantee} on file {file}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = FileAccessGrant {
+                    id: grant.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    file: file.clone(),
+                    grantee: grantee.clone(),
+                    granted_by: principal.person_id.clone(),
+                    state: FileGrantState::Active,
+                };
+                if let Err(e) = self.store.commit_file_grant(None, entity) {
+                    return self.map_store_error(e, "file grant");
+                }
+                self.executed(
+                    ReceiptEvent::FileAccessGranted,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    grant.as_str(),
+                    1,
+                    now,
+                    &format!("file={file} grantee={grantee}"),
+                )
+            }
+            Command::RevokeFileAccess {
+                grant,
+                expected_revision,
+                ..
+            } => {
+                let mut g: FileAccessGrant = load!(
+                    self.store.get_file_grant(tenant_id, grant),
+                    self.store.locate_file_grant(grant),
+                    format!("file grant {grant}")
+                );
+                let reference: FileReference = load!(
+                    self.store.get_file_reference(tenant_id, &g.file),
+                    self.store.locate_file_reference(&g.file),
+                    format!("file {}", g.file)
+                );
+                subject_check!(Some(&reference.owner));
+                if g.state != FileGrantState::Active {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("file grant {grant}"),
+                            detail: format!("state {:?} is not Active", g.state),
+                        },
+                        now,
+                    );
+                }
+                if g.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("file grant {grant}"),
+                        expected: expected_revision.0,
+                        actual: g.revision.0,
+                    });
+                }
+                g.state = FileGrantState::Revoked;
+                g.revision = g.revision.next();
+                let new_rev = g.revision.0;
+                let detail = format!("file={} grantee={}", g.file, g.grantee);
+                if let Err(e) = self.store.commit_file_grant(Some(*expected_revision), g) {
+                    return self.map_store_error(e, "file grant");
+                }
+                self.executed(
+                    ReceiptEvent::FileAccessRevoked,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    grant.as_str(),
+                    new_rev,
+                    now,
+                    &detail,
+                )
+            }
             Command::CreateTenant { .. } => {
                 unreachable!("CreateTenant handled by its own path")
             }
@@ -2335,6 +3026,12 @@ fn command_object_id(cmd: &Command) -> String {
         Command::FulfilCommitment { commitment, .. } => commitment.to_string(),
         Command::CancelCommitment { commitment, .. } => commitment.to_string(),
         Command::RecordObservation { observation, .. } => observation.to_string(),
+        Command::DefineForm { form, .. } => form.to_string(),
+        Command::SubmitForm { submission, .. } => submission.to_string(),
+        Command::ReviewSubmission { submission, .. } => submission.to_string(),
+        Command::AttachFile { file, .. } => file.to_string(),
+        Command::GrantFileAccess { file, .. } => file.to_string(),
+        Command::RevokeFileAccess { grant, .. } => grant.to_string(),
     }
 }
 
@@ -2374,6 +3071,12 @@ fn command_carried_subject(cmd: &Command) -> Option<&PersonId> {
         Command::PostNeed { person, .. } => Some(person),
         Command::PostOffer { person, .. } => Some(person),
         Command::RecordObservation { person, .. } => Some(person),
+        Command::SubmitForm { person, .. } => Some(person),
+        Command::AttachFile { owner, .. } => Some(owner),
+        // ReviewSubmission and GrantFileAccess/RevokeFileAccess
+        // carry no subject on their face: their subjects (the
+        // submitter, the file's owner) live in state and are
+        // checked in the kernel-authorization stage.
         _ => None,
     }
 }
