@@ -256,6 +256,22 @@ is no whole-document save path in the core — every mutation is a
 typed command committed against an expected revision.
 Receipt p1-012.
 
+PHASE 2 EVIDENCE (2026-11-24): the proof is extended from
+sequential stale writes to genuinely concurrent writers.
+`racing_writers_exactly_one_wins()` passes: two administrators
+on two threads, barrier-released, race AssignRole on the same
+membership with the same expected revision (2) through the full
+pipeline — exactly one executes, the loser receives
+Conflict{expected: 2, actual: 3}, the membership revision
+advances exactly once, and the receipt chain verifies.
+`racing_assignments_create_exactly_one()` passes for the
+creation form: two offers of one open work order yield exactly
+one assignment; the loser is denied by the winner's state.
+Boundary, stated plainly: the kernel is single-writer by
+construction, so this proves one-kernel concurrency; a
+multi-kernel race is Phase 10's mesh question, not claimed
+here. Receipt p2-004.
+
 STATE: PROVEN
 
 ---

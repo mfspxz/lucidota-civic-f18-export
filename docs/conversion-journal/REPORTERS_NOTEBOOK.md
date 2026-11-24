@@ -79,3 +79,64 @@ Unknown:
 Whether the host's grant payload can grow typed capabilities
 without a manifest v2 (005's open question). Phase 1 routed
 around it. Phase 8/10 will have to answer it.
+
+## Phase 2 — work model completed, receipts hardened (2026-11-24)
+
+Interesting:
+§34's receipt chain was written (in the mission) before the
+lifecycle it receipts, and it designed Phase 2: the chain has
+exactly one verification event, so there is exactly one
+verification act — VerifyWorkOrder flips the completing
+assignment to Verified in the same transaction. Nobody
+debated "should assignments verify separately?" The chain
+had already answered.
+
+Interesting:
+DependencyKind has two spellings (Blocks / BlockedBy) for one
+fact. Normalising at the kernel boundary — storing only
+(blocker, blocked), keeping the spelling as provenance — made
+"duplicate declared the other way around" a non-case. The
+test for it reads almost like a tautology. That is what a
+structural fix feels like from inside the test suite.
+
+Security:
+Decline inherited suspension's shape for free. Autopsy row 8:
+pausing a member releases their commitments. An assignee
+declining an offer is the same release one level down — state
+transition on the assignment, work order reopens — and it
+needed no new machinery, just the same release shape applied
+consistently. One release semantics in the system, two uses.
+
+Interesting:
+Receipt hardening was an interface, not a mechanism.
+verify_chain already recomputed everything; what was missing
+was a way to run it against text an auditor found on disk,
+and a way to carve one tenant's subsequence out of a shared
+chain and prove the carving honest. ~70 lines. The chain was
+self-describing from Phase 1; Phase 2 just let other people
+check.
+
+Bad result (an honest boundary):
+The concurrency proof serialises through a Mutex in the test,
+because the kernel is `&mut self` single-writer by design. What
+is proven is "two principals, one kernel, one winner, typed
+conflict." What is NOT proven is two kernels racing on shared
+storage — that is mesh's problem (Phase 10) and the journal
+says so rather than letting "concurrency tests pass" imply
+more than it does.
+
+Unknown:
+Whether the dependency gate belongs on completion only, or
+also on acceptance (start-gating). Phase 2 gates completion —
+"done" is the claim a blocker falsifies — but a tenant whose
+work is expensive to start might disagree. That is a policy
+question and the kernel currently has no policy surface for
+it. Named, not decided.
+
+Unknown:
+Milestone ↔ work-order linkage. §13 puts Milestone on Project
+and stops there. Whether a milestone should *gate* on a set of
+work orders (derived achievement) or stay a purely declared
+marker is undesigned; Phase 2 ships the declared marker only,
+because deriving it silently would contradict the "nothing
+promotes itself" rule the rest of the core follows.
