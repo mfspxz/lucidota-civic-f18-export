@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/civic-core", "crates/civic-store", "crates/civic-host", "crates/civic-project"]
+members = ["crates/civic-core", "crates/civic-store", "crates/civic-host", "crates/civic-project", "crates/civic-tools"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

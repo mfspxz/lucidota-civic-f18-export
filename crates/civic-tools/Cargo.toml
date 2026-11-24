@@ -1,0 +1,12 @@
+[package]
+name = "civic-tools"
+version = "0.1.0"
+edition = "2021"
+description = "Civic OS Phase 12 tools: the §35 conversion report generator and the benchmark runner. Tools, not product: they read the conversion's records and measure the core; they contain no domain logic."
+
+[dependencies]
+civic-core = { path = "../civic-core" }
+civic-store = { path = "../civic-store" }
+organelle-manifest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
