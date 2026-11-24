@@ -509,3 +509,76 @@ boundary is faithful; it says nothing about whether it is
 fast. Phase 10 owns the multi-kernel question, and this
 phase's journal names it rather than letting the socket
 imply otherwise.
+
+## Phase 9 — local deployment, sync posture, crash honesty (2026-11-24)
+
+Interesting:
+The local deployment was already built — twice. 008 wrote
+in Phase 1 that the append-log adapter "is the local/
+offline shape," and Phase 8 built the host generic over
+the repository and named the one untested pairing. Phase
+9's persistence work was assembly and proof: the slice
+replayed digest-identical on the first full run. The
+genuinely new code in a "deployment" phase is a vocabulary
+(sync posture) and an error type (CorruptLog). That is the
+conversion thesis at its strongest so far: the deployment
+forms are falling out of the core instead of being built
+per form.
+
+Security:
+§12's honesty rule — "do not lie by calling local-only
+state globally confirmed" — turned out to be a type-level
+fact waiting to be written down. There is no command
+variant that targets Synced, and the transition table has
+no LocalOnly -> Synced edge at all. A local admin with
+every capability the tenant can mint still cannot declare
+an entity replicated: the lie is not forbidden by a check,
+it is unrepresentable in the command set. Same species as
+Phase 5's one-variant FileVisibility, one level up — a
+whole state unreachable by construction.
+
+Security:
+Crash honesty had a quiet half I almost missed: the
+append handle is opened only AFTER replay completes, so a
+failed open cannot have written anything — "the failed
+open leaves the file byte-for-byte untouched" is not a
+discipline the code follows, it is a consequence of the
+open order. The test asserts the bytes anyway; invariants
+you get by construction still deserve witnesses.
+
+Interesting:
+Posture is a record about the entity, not a field on it,
+and the reason is revision semantics: a work order's
+revision means its work state, so queueing it for sync
+must not bump it — otherwise every sync bookkeeping act
+would falsify the expected revisions other commands are
+racing on. One entity, two revision counters, two
+meanings, kept apart. Phase 4's "the core never stores a
+derived fact" has a sibling now: the core never lets
+bookkeeping impersonate a domain mutation.
+
+Interesting:
+The digest trap (bootstrap grants are additive at bind, so
+compare the replayed store, not the rebound kernel) was
+avoided by design this time — because Phases 3 and 6 wrote
+it down after walking into it. Third occurrence of the
+pattern, first time as a non-event. The notebook's
+compounding interest, visible in a single avoided bug.
+
+Bad result:
+The posture question's authority rule is wider than the
+Phase 5–7 read questions': any tenant-bound principal may
+read any entity's posture. The defence is honest —
+posture is four states of operational metadata, no
+content — but it is a deliberate widening relative to the
+established pattern, and it is recorded here and in the
+code rather than passed over. Phase 10 may tighten it
+when posture starts crossing the wire.
+
+Unknown:
+§27's `civic init` / `civic invite` CLI is not built. The
+local deployment is a binary, a config file, and a log
+path — installable by an operator, not yet by a pal. The
+machinery it would project (§25) all exists; the surface
+doesn't, and the journal says so instead of letting
+"Deployment C stood up" imply a friend could install it.
