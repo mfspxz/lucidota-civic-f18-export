@@ -13,6 +13,13 @@
 //! tenant) and enforce expected-revision commits atomically
 //! (single-threaded `&mut self` commit = the transaction).
 
+// The MemoryStore digest builds one serde_json::json! snapshot
+// with an entry per entity family; the macro's expansion crossed
+// the default recursion limit as families were added
+// (re-verdicts, then relationships). The limit is a compiler
+// knob, not a design constraint.
+#![recursion_limit = "256"]
+
 use civic_core::capability::{CapabilityGrant, Membership, Role};
 use civic_core::content::{ContentDocument, ContentRevision};
 use civic_core::domain::{Assignment, Dependency, Milestone, Organization, Project, WorkOrder};
@@ -22,15 +29,17 @@ use civic_core::id::{
     AssignmentId, ContentDocumentId, ContentRevisionId, DependencyId, EventId, FileGrantId,
     FileReferenceId, FormDefinitionId, FormRevisionId, InventoryObservationId, MembershipId,
     MessageId, MilestoneId, NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId,
-    PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId,
-    ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
+    PersonId, PlaceId, ProjectId, RelationshipId, ReservationId, ResourceCommitmentId, ResourceId,
+    ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId,
+    WorkOrderId,
 };
 use civic_core::identity::{IdentityBinding, Person};
 use civic_core::mesh::{
-    AppliedOpRecord, ConflictId, ConflictRecord, NodeId, OpRecord, PeerDeclaration,
+    AppliedOpRecord, ConflictId, ConflictRecord, NodeId, OpRecord, PeerDeclaration, ReVerdictRecord,
 };
 use civic_core::messaging::{Message, NotificationChannel, NotificationPreference, OutboxEntry};
 use civic_core::receipt::Receipt;
+use civic_core::relationships::RelationshipDeclaration;
 use civic_core::resources::{
     InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
 };
@@ -39,10 +48,10 @@ use civic_core::store::{
     FileAccessGrantStore, FileReferenceStore, FormDefinitionStore, GrantStore,
     IdentityBindingStore, InventoryObservationStore, MembershipStore, MessageStore, MilestoneStore,
     NotificationPreferenceStore, OccurrenceStore, OpLogStore, OrganizationStore, OutboxStore,
-    PeerStore, PersonStore, PlaceStore, ProjectStore, ReceiptStore, Repository, ReservationStore,
-    ResourceCommitmentStore, ResourceNeedStore, ResourceOfferStore, ResourceStore, RoleStore,
-    ScheduleStore, StoreCapabilities, StoreError, SubmissionStore, SyncStore, TenantStore,
-    UsageStore, WorkOrderStore,
+    PeerStore, PersonStore, PlaceStore, ProjectStore, ReVerdictStore, ReceiptStore,
+    RelationshipStore, Repository, ReservationStore, ResourceCommitmentStore, ResourceNeedStore,
+    ResourceOfferStore, ResourceStore, RoleStore, ScheduleStore, StoreCapabilities, StoreError,
+    SubmissionStore, SyncStore, TenantStore, UsageStore, WorkOrderStore,
 };
 use civic_core::sync::{SyncEntityKind, SyncRecord};
 use civic_core::tenant::Tenant;
@@ -133,6 +142,12 @@ pub struct MemoryStore {
     /// id) — Phase 10. Resolved records stay; nothing here is
     /// ever deleted.
     conflicts: BTreeMap<Key, ConflictRecord>,
+    /// Current re-verdict records keyed by subject op id —
+    /// post-Phase 12 (the re-verdict model). One current
+    /// record per subject; superseded revisions survive in
+    /// the append log, and the applied-op registry's first
+    /// verdicts are a separate map this never touches.
+    reverdicts: BTreeMap<String, ReVerdictRecord>,
     receipts: Vec<Receipt>,
     advertised: Option<StoreCapabilities>,
     /// Test-facing fault injection (Phase 6): when set,
@@ -159,6 +174,10 @@ pub struct MemoryStore {
     /// works, and only budget-subject principals are gated
     /// by this surface at all. No production path sets it.
     usage_read_failure: Option<String>,
+    /// Cross-tenant relationship declarations keyed by
+    /// (declaring tenant, declaration id) — follow-up 6.
+    /// Revoked declarations stay; nothing here is ever deleted.
+    relationships: BTreeMap<Key, RelationshipDeclaration>,
     /// Test-facing fault injection (Phase 6): when set,
     /// `preference_for` returns a row naming a *different*
     /// person than the one asked about — an incoherent read,
@@ -267,8 +286,10 @@ impl MemoryStore {
             "op_records": self.op_records.values().collect::<Vec<_>>(),
             "applied_ops": self.applied_ops.values().collect::<Vec<_>>(),
             "conflicts": self.conflicts.values().collect::<Vec<_>>(),
+            "reverdicts": self.reverdicts.values().collect::<Vec<_>>(),
             "budgets": self.budgets.values().collect::<Vec<_>>(),
             "usage": self.usage.values().collect::<Vec<_>>(),
+            "relationships": self.relationships.values().collect::<Vec<_>>(),
             "receipts": self.receipts,
         });
         hex::encode(Sha256::digest(
@@ -1617,6 +1638,35 @@ impl ConflictStore for MemoryStore {
     }
 }
 
+impl ReVerdictStore for MemoryStore {
+    fn get_reverdict(&self, subject_op_id: &str) -> Result<Option<ReVerdictRecord>, StoreError> {
+        Ok(self.reverdicts.get(subject_op_id).cloned())
+    }
+    fn reverdicts_in_tenant(&self, tenant: &TenantId) -> Result<Vec<ReVerdictRecord>, StoreError> {
+        Ok(self
+            .reverdicts
+            .values()
+            .filter(|r| &r.tenant == tenant)
+            .cloned()
+            .collect())
+    }
+    fn commit_reverdict(
+        &mut self,
+        expected: Option<Revision>,
+        record: ReVerdictRecord,
+    ) -> Result<(), StoreError> {
+        check_commit(
+            self.reverdicts
+                .get(&record.subject_op_id)
+                .map(|r| r.revision),
+            expected,
+            "re-verdict",
+        )?;
+        self.reverdicts.insert(record.subject_op_id.clone(), record);
+        Ok(())
+    }
+}
+
 impl UsageStore for MemoryStore {
     fn get_budget(
         &self,
@@ -1674,6 +1724,48 @@ impl ReceiptStore for MemoryStore {
     }
     fn append_receipt(&mut self, receipt: Receipt) -> Result<(), StoreError> {
         self.receipts.push(receipt);
+        Ok(())
+    }
+}
+
+impl RelationshipStore for MemoryStore {
+    fn get_relationship(
+        &self,
+        tenant: &TenantId,
+        id: &RelationshipId,
+    ) -> Result<Option<RelationshipDeclaration>, StoreError> {
+        Ok(self.relationships.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_relationship(&self, id: &RelationshipId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .relationships
+            .values()
+            .find(|d| d.id == *id)
+            .map(|d| d.tenant.clone()))
+    }
+    fn relationships_in_tenant(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<RelationshipDeclaration>, StoreError> {
+        Ok(self
+            .relationships
+            .values()
+            .filter(|d| d.tenant == *tenant)
+            .cloned()
+            .collect())
+    }
+    fn commit_relationship(
+        &mut self,
+        expected: Option<Revision>,
+        declaration: RelationshipDeclaration,
+    ) -> Result<(), StoreError> {
+        let k = key(&declaration.tenant, declaration.id.as_str());
+        check_commit(
+            self.relationships.get(&k).map(|d| d.revision),
+            expected,
+            "relationship",
+        )?;
+        self.relationships.insert(k, declaration);
         Ok(())
     }
 }
@@ -1933,6 +2025,10 @@ fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
             let c: ConflictRecord = entity_from(entity)?;
             inner.commit_conflict(expected_for(c.revision), c)
         }
+        "put_reverdict" => {
+            let r: ReVerdictRecord = entity_from(entity)?;
+            inner.commit_reverdict(expected_for(r.revision), r)
+        }
         "put_budget" => {
             let b: civic_core::UsageBudget = entity_from(entity)?;
             inner.commit_budget(expected_for(b.revision), b)
@@ -1940,6 +2036,10 @@ fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
         "put_usage" => {
             let u: civic_core::UsageRecord = entity_from(entity)?;
             inner.commit_usage(expected_for(u.revision), u)
+        }
+        "put_relationship" => {
+            let d: RelationshipDeclaration = entity_from(entity)?;
+            inner.commit_relationship(expected_for(d.revision), d)
         }
         "append_receipt" => {
             let r: Receipt = entity_from(entity)?;
@@ -2974,6 +3074,27 @@ impl ConflictStore for AppendLogStore {
     }
 }
 
+impl ReVerdictStore for AppendLogStore {
+    fn get_reverdict(&self, subject_op_id: &str) -> Result<Option<ReVerdictRecord>, StoreError> {
+        self.inner.get_reverdict(subject_op_id)
+    }
+    fn reverdicts_in_tenant(&self, tenant: &TenantId) -> Result<Vec<ReVerdictRecord>, StoreError> {
+        self.inner.reverdicts_in_tenant(tenant)
+    }
+    fn commit_reverdict(
+        &mut self,
+        expected: Option<Revision>,
+        record: ReVerdictRecord,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_reverdict",
+            record,
+            self.inner.commit_reverdict(expected, record.clone())
+        )
+    }
+}
+
 impl UsageStore for AppendLogStore {
     fn get_budget(
         &self,
@@ -3025,6 +3146,38 @@ impl ReceiptStore for AppendLogStore {
             "append_receipt",
             receipt,
             self.inner.append_receipt(receipt.clone())
+        )
+    }
+}
+
+impl RelationshipStore for AppendLogStore {
+    fn get_relationship(
+        &self,
+        tenant: &TenantId,
+        id: &RelationshipId,
+    ) -> Result<Option<RelationshipDeclaration>, StoreError> {
+        self.inner.get_relationship(tenant, id)
+    }
+    fn locate_relationship(&self, id: &RelationshipId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_relationship(id)
+    }
+    fn relationships_in_tenant(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<RelationshipDeclaration>, StoreError> {
+        self.inner.relationships_in_tenant(tenant)
+    }
+    fn commit_relationship(
+        &mut self,
+        expected: Option<Revision>,
+        declaration: RelationshipDeclaration,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_relationship",
+            declaration,
+            self.inner
+                .commit_relationship(expected, declaration.clone())
         )
     }
 }

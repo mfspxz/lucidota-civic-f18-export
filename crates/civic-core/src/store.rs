@@ -798,6 +798,35 @@ pub trait ConflictStore {
     ) -> Result<(), StoreError>;
 }
 
+/// Re-verdict records (post-Phase 12, the mesh re-verdict
+/// model). One current record per subject operation, keyed
+/// by op id (op ids are globally unique: origin + chain
+/// position). Records are revisioned: a later settlement
+/// re-verdicts the same subject by committing a new revision
+/// against the current one — the store holds the latest, the
+/// append log preserves every revision, and the applied-op
+/// registry's first verdict is a different record that this
+/// surface never touches.
+pub trait ReVerdictStore {
+    /// The current re-verdict for one subject operation, if
+    /// one has been recorded.
+    fn get_reverdict(
+        &self,
+        subject_op_id: &str,
+    ) -> Result<Option<crate::mesh::ReVerdictRecord>, StoreError>;
+    /// Every current re-verdict record in this tenant. A read
+    /// for projections and tests.
+    fn reverdicts_in_tenant(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<crate::mesh::ReVerdictRecord>, StoreError>;
+    fn commit_reverdict(
+        &mut self,
+        expected: Option<Revision>,
+        record: crate::mesh::ReVerdictRecord,
+    ) -> Result<(), StoreError>;
+}
+
 /// Usage budgets and their accounting records (Phase 12,
 /// ST-08). Budgets are deployment-provisioned records, like
 /// peer declarations: `commit_budget` is revision-checked so
@@ -908,6 +937,7 @@ pub trait Repository:
     + PeerStore
     + OpLogStore
     + ConflictStore
+    + ReVerdictStore
     + UsageStore
     + RelationshipStore
 {
