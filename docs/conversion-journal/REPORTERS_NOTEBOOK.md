@@ -674,3 +674,61 @@ revocation conflict must know the id names a grant, not a
 file. Recorded in mesh.rs at the mapping; fixing it
 properly means giving FileAccessGrant a kind of its own,
 which Phase 9 excluded on purpose. Left as found, named.
+
+## Phase 11 — projections, World Packs, Radio as a view (2026-11-24)
+
+Interesting:
+The projection layer was already built — by accident, in
+pieces, by phases solving their own problems. The receipt
+export is an existence index. The published question is
+exactly the reader's door a public view needs. Phase 10's
+conflict trait literally documents itself as "a read for
+projections and tests." Phase 11 added a crate of client
+code and zero core lines, and the zero is the finding:
+the read side of a system is designed by what the write
+side refuses to do. Every fence the kernel built for
+mutations turned out to be a fence a projection inherits
+for free.
+
+Interesting:
+Clippy improved the architecture. My first view.rs
+imported ten store traits by name; clippy called them
+unused, because the `Repository` supertrait surface
+already carries the methods. The correction is a design
+fact worth more than the lint: the projection crate names
+NO store trait. Its whole vocabulary for touching state
+is `&Kernel` plus the kernel's own questions. A crate
+that cannot name the store's traits cannot grow a
+store-shaped side door later without someone noticing
+the import appear.
+
+Security:
+The conflicted view is §12's honesty rule at the
+presentation layer. It would have been easy — natural,
+even — for the community view to render the tenant's
+people, projects and published pages and quietly omit a
+divergence that lives in a different module. Instead the
+conflict is a section of the document, with the
+entity's posture read back through the kernel's question
+so it says `Conflicted` in the kernel's own words. A
+projection that shows only the untroubled parts is
+calling conflicted state clean, which is the LocalOnly/
+Synced lie wearing a UI.
+
+Bad result:
+The view has no skin. §31-A imagines a living diorama;
+what this phase delivers is a JSON document with a
+digest. That is the honest boundary — a projection is
+the contract a skin consumes, and building the diorama
+inside the conversion would have mixed presentation
+fashion into the evidence — but the notebook records it
+plainly: nobody can *look* at Cute City yet. They can
+verify it, which is a different pleasure.
+
+Interesting (small):
+Radio's "now" turned out to need no clock and no feed
+table: the chain position of the latest
+DocumentPublished receipt IS the editorial present. The
+source kept a whole table to know what was on; the
+receipt chain had been keeping that fact since Phase 1,
+as a side effect of refusing to mutate without one.
