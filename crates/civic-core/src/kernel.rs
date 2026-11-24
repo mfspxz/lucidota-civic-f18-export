@@ -28,6 +28,10 @@ use crate::id::{PersonId, Revision, RoleId, TenantId};
 use crate::identity::AuthenticatedPrincipal;
 use crate::policy::PolicyOutcome;
 use crate::receipt::{Receipt, ReceiptDraft, ReceiptEvent};
+use crate::resources::{
+    CommitmentState, InventoryObservation, Resource, ResourceCommitment, ResourceNeed,
+    ResourceOffer,
+};
 use crate::store::{Repository, StoreError};
 use crate::tenant::{RoleDefinition, Tenant};
 use crate::verdict::{
@@ -1667,6 +1671,482 @@ impl<S: Repository> Kernel<S> {
                     "",
                 )
             }
+            Command::RegisterResource {
+                resource,
+                name,
+                unit,
+                ..
+            } => {
+                if let Ok(Some(_)) = self.store.get_resource(tenant_id, resource) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("resource {resource}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = Resource {
+                    id: resource.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    name: name.clone(),
+                    unit: unit.clone(),
+                };
+                if let Err(e) = self.store.commit_resource(None, entity) {
+                    return self.map_store_error(e, "resource");
+                }
+                self.executed(
+                    ReceiptEvent::ResourceRegistered,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    resource.as_str(),
+                    1,
+                    now,
+                    &format!("unit={unit}"),
+                )
+            }
+            Command::PostNeed {
+                need,
+                resource,
+                quantity,
+                person,
+                ..
+            } => {
+                let _r: Resource = load!(
+                    self.store.get_resource(tenant_id, resource),
+                    self.store.locate_resource(resource),
+                    format!("resource {resource}")
+                );
+                let _p: crate::identity::Person = load!(
+                    self.store.get_person(tenant_id, person),
+                    self.store.locate_person(person),
+                    format!("person {person}")
+                );
+                if let Ok(Some(_)) = self.store.get_need(tenant_id, need) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("need {need}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = ResourceNeed {
+                    id: need.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    resource: resource.clone(),
+                    quantity: *quantity,
+                    requested_by: person.clone(),
+                };
+                if let Err(e) = self.store.commit_need(None, entity) {
+                    return self.map_store_error(e, "need");
+                }
+                self.executed(
+                    ReceiptEvent::NeedPosted,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    need.as_str(),
+                    1,
+                    now,
+                    &format!("resource={resource} quantity={quantity} by={person}"),
+                )
+            }
+            Command::PostOffer {
+                offer,
+                resource,
+                quantity,
+                person,
+                need,
+                ..
+            } => {
+                let _r: Resource = load!(
+                    self.store.get_resource(tenant_id, resource),
+                    self.store.locate_resource(resource),
+                    format!("resource {resource}")
+                );
+                let _p: crate::identity::Person = load!(
+                    self.store.get_person(tenant_id, person),
+                    self.store.locate_person(person),
+                    format!("person {person}")
+                );
+                if let Some(n) = need {
+                    let target: ResourceNeed = load!(
+                        self.store.get_need(tenant_id, n),
+                        self.store.locate_need(n),
+                        format!("need {n}")
+                    );
+                    if target.resource != *resource {
+                        return self.deny_receipted(
+                            tenant_id,
+                            Some(principal),
+                            cmd,
+                            DenyReason::InvalidState {
+                                entity: format!("need {n}"),
+                                detail: format!(
+                                    "offer is for resource {resource} but need {n} is for resource {}",
+                                    target.resource
+                                ),
+                            },
+                            now,
+                        );
+                    }
+                }
+                if let Ok(Some(_)) = self.store.get_offer(tenant_id, offer) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("offer {offer}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = ResourceOffer {
+                    id: offer.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    resource: resource.clone(),
+                    quantity: *quantity,
+                    claimed: 0,
+                    offered_by: person.clone(),
+                    need: need.clone(),
+                };
+                if let Err(e) = self.store.commit_offer(None, entity) {
+                    return self.map_store_error(e, "offer");
+                }
+                self.executed(
+                    ReceiptEvent::OfferPosted,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    offer.as_str(),
+                    1,
+                    now,
+                    &format!(
+                        "resource={resource} quantity={quantity} by={person}{}",
+                        match need {
+                            Some(n) => format!(" need={n}"),
+                            None => String::new(),
+                        }
+                    ),
+                )
+            }
+            Command::AcceptOffer {
+                commitment,
+                offer,
+                need,
+                quantity,
+                ..
+            } => {
+                let mut off: ResourceOffer = load!(
+                    self.store.get_offer(tenant_id, offer),
+                    self.store.locate_offer(offer),
+                    format!("offer {offer}")
+                );
+                // Resolve which need this commitment answers.
+                // A targeted offer's target governs — naming a
+                // different need is a redirect, and a redirect
+                // would let an accepter move a claim off the
+                // need it was offered to.
+                let effective_need = match (&off.need, need) {
+                    (Some(target), Some(named)) if target != named => {
+                        return self.deny_receipted(
+                            tenant_id,
+                            Some(principal),
+                            cmd,
+                            DenyReason::InvalidState {
+                                entity: format!("offer {offer}"),
+                                detail: format!(
+                                    "offer is targeted at need {target}; it cannot be accepted against need {named}"
+                                ),
+                            },
+                            now,
+                        );
+                    }
+                    (Some(target), _) => Some(target.clone()),
+                    (None, named) => named.clone(),
+                };
+                if let Some(n) = &effective_need {
+                    let target: ResourceNeed = load!(
+                        self.store.get_need(tenant_id, n),
+                        self.store.locate_need(n),
+                        format!("need {n}")
+                    );
+                    if target.resource != off.resource {
+                        return self.deny_receipted(
+                            tenant_id,
+                            Some(principal),
+                            cmd,
+                            DenyReason::InvalidState {
+                                entity: format!("need {n}"),
+                                detail: format!(
+                                    "offer is for resource {} but need {n} is for resource {}",
+                                    off.resource, target.resource
+                                ),
+                            },
+                            now,
+                        );
+                    }
+                }
+                if let Ok(Some(_)) = self.store.get_commitment(tenant_id, commitment) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("commitment {commitment}"),
+                        },
+                        now,
+                    );
+                }
+                // THE QUANTITY CLAIM. The check reads the offer
+                // as loaded *inside this transaction* and the
+                // increment commits against the revision just
+                // read — `execute` is the transaction boundary
+                // (§9), so no other claim can interleave between
+                // the check and the commit. There is no earlier
+                // read to race: the command carried no remainder
+                // observation, and the store surface offers
+                // none. The claim is all-or-nothing — a partial
+                // claim would silently rewrite what the accepter
+                // agreed to.
+                let remaining = off.quantity - off.claimed;
+                if *quantity > remaining {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::QuantityExhausted {
+                            entity: format!("offer {offer}"),
+                            remaining,
+                        },
+                        now,
+                    );
+                }
+                // Claim the quantity BEFORE recording the
+                // commitment: if the second commit fails, claim
+                // leaks (fail closed — quantity stays claimed
+                // with no commitment, never over-committed).
+                let off_rev = off.revision;
+                off.claimed += quantity;
+                off.revision = off.revision.next();
+                if let Err(e) = self.store.commit_offer(Some(off_rev), off.clone()) {
+                    return self.map_store_error(e, "offer");
+                }
+                let entity = ResourceCommitment {
+                    id: commitment.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    offer: offer.clone(),
+                    need: effective_need.clone(),
+                    quantity: *quantity,
+                    person: off.offered_by.clone(),
+                    state: CommitmentState::Active,
+                };
+                if let Err(e) = self.store.commit_commitment(None, entity) {
+                    return self.map_store_error(e, "commitment");
+                }
+                self.executed(
+                    ReceiptEvent::OfferAccepted,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    commitment.as_str(),
+                    1,
+                    now,
+                    &format!(
+                        "offer={offer} quantity={quantity} bound={}{}",
+                        off.offered_by,
+                        match &effective_need {
+                            Some(n) => format!(" need={n}"),
+                            None => String::new(),
+                        }
+                    ),
+                )
+            }
+            Command::FulfilCommitment {
+                commitment,
+                expected_revision,
+                ..
+            } => {
+                let mut c: ResourceCommitment = load!(
+                    self.store.get_commitment(tenant_id, commitment),
+                    self.store.locate_commitment(commitment),
+                    format!("commitment {commitment}")
+                );
+                subject_check!(Some(&c.person));
+                if c.state != CommitmentState::Active {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("commitment {commitment}"),
+                            detail: format!("state {:?} is not Active", c.state),
+                        },
+                        now,
+                    );
+                }
+                if c.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("commitment {commitment}"),
+                        expected: expected_revision.0,
+                        actual: c.revision.0,
+                    });
+                }
+                c.state = CommitmentState::Fulfilled;
+                c.revision = c.revision.next();
+                let new_rev = c.revision.0;
+                if let Err(e) = self.store.commit_commitment(Some(*expected_revision), c) {
+                    return self.map_store_error(e, "commitment");
+                }
+                self.executed(
+                    ReceiptEvent::CommitmentFulfilled,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    commitment.as_str(),
+                    new_rev,
+                    now,
+                    "",
+                )
+            }
+            Command::CancelCommitment {
+                commitment,
+                expected_revision,
+                ..
+            } => {
+                let mut c: ResourceCommitment = load!(
+                    self.store.get_commitment(tenant_id, commitment),
+                    self.store.locate_commitment(commitment),
+                    format!("commitment {commitment}")
+                );
+                subject_check!(Some(&c.person));
+                if c.state != CommitmentState::Active {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("commitment {commitment}"),
+                            detail: format!("state {:?} is not Active", c.state),
+                        },
+                        now,
+                    );
+                }
+                if c.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("commitment {commitment}"),
+                        expected: expected_revision.0,
+                        actual: c.revision.0,
+                    });
+                }
+                let mut off: ResourceOffer = load!(
+                    self.store.get_offer(tenant_id, &c.offer),
+                    self.store.locate_offer(&c.offer),
+                    format!("offer {}", c.offer)
+                );
+                // Release in the fail-closed order: cancel the
+                // commitment first, then return its quantity to
+                // the offer. A failure between the two leaks the
+                // claim (quantity stays claimed, commitment
+                // gone); the reverse order could free quantity
+                // whose commitment still stands, and a second
+                // cancel is a state denial — so the quantity can
+                // never be released twice. Invariant: an Active
+                // commitment implies the offer's `claimed`
+                // includes its quantity exactly once.
+                debug_assert!(off.claimed >= c.quantity);
+                let c_rev = c.revision;
+                let quantity = c.quantity;
+                c.state = CommitmentState::Cancelled;
+                c.revision = c.revision.next();
+                let new_rev = c.revision.0;
+                if let Err(e) = self.store.commit_commitment(Some(c_rev), c) {
+                    return self.map_store_error(e, "commitment");
+                }
+                let off_rev = off.revision;
+                off.claimed = off.claimed.saturating_sub(quantity);
+                off.revision = off.revision.next();
+                if let Err(e) = self.store.commit_offer(Some(off_rev), off) {
+                    return self.map_store_error(e, "offer");
+                }
+                self.executed(
+                    ReceiptEvent::CommitmentCancelled,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    commitment.as_str(),
+                    new_rev,
+                    now,
+                    &format!("released={quantity}"),
+                )
+            }
+            Command::RecordObservation {
+                observation,
+                resource,
+                quantity,
+                person,
+                ..
+            } => {
+                let _r: Resource = load!(
+                    self.store.get_resource(tenant_id, resource),
+                    self.store.locate_resource(resource),
+                    format!("resource {resource}")
+                );
+                let _p: crate::identity::Person = load!(
+                    self.store.get_person(tenant_id, person),
+                    self.store.locate_person(person),
+                    format!("person {person}")
+                );
+                if let Ok(Some(_)) = self.store.get_observation(tenant_id, observation) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("observation {observation}"),
+                        },
+                        now,
+                    );
+                }
+                // An observation is evidence, not state: this
+                // arm writes exactly one new record and touches
+                // no need, offer, or commitment — there is no
+                // total here to update, because totals are
+                // derived (autopsy row 34).
+                let entity = InventoryObservation {
+                    id: observation.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    resource: resource.clone(),
+                    quantity: *quantity,
+                    observed_by: person.clone(),
+                    observed_at: now,
+                };
+                if let Err(e) = self.store.commit_observation(None, entity) {
+                    return self.map_store_error(e, "observation");
+                }
+                self.executed(
+                    ReceiptEvent::ObservationRecorded,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    observation.as_str(),
+                    1,
+                    now,
+                    &format!("resource={resource} quantity={quantity} by={person}"),
+                )
+            }
             Command::CreateTenant { .. } => {
                 unreachable!("CreateTenant handled by its own path")
             }
@@ -1848,6 +2328,13 @@ fn command_object_id(cmd: &Command) -> String {
         Command::DefineSchedule { schedule, .. } => schedule.to_string(),
         Command::ReserveOccurrence { occurrence, .. } => occurrence.to_string(),
         Command::CancelReservation { reservation, .. } => reservation.to_string(),
+        Command::RegisterResource { resource, .. } => resource.to_string(),
+        Command::PostNeed { need, .. } => need.to_string(),
+        Command::PostOffer { offer, .. } => offer.to_string(),
+        Command::AcceptOffer { offer, .. } => offer.to_string(),
+        Command::FulfilCommitment { commitment, .. } => commitment.to_string(),
+        Command::CancelCommitment { commitment, .. } => commitment.to_string(),
+        Command::RecordObservation { observation, .. } => observation.to_string(),
     }
 }
 
@@ -1884,6 +2371,9 @@ fn command_carried_subject(cmd: &Command) -> Option<&PersonId> {
     match cmd {
         Command::GrantMembership { person, .. } => Some(person),
         Command::ReserveOccurrence { person, .. } => Some(person),
+        Command::PostNeed { person, .. } => Some(person),
+        Command::PostOffer { person, .. } => Some(person),
+        Command::RecordObservation { person, .. } => Some(person),
         _ => None,
     }
 }
