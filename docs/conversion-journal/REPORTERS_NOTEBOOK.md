@@ -1182,3 +1182,59 @@ recorded in the journal; no history was rewritten by
 anyone. Gates on the assembled tree, run by this lane:
 fmt clean, clippy -D warnings clean, cargo test
 --workspace 167/167.
+
+
+## Follow-up — tenant lifecycle: the freeze, and the deletion that isn't (2026-11-24)
+
+The last open item on the Phase 12 list was the first one
+008-tenancy ever named: a tenant could be created and never
+retired. The design pass found the two candidate retirements
+are not symmetric. Deletion has nowhere honest to stand — a
+tenant's receipts are its history's only evidence, the
+completeness machinery (tenant exports, HR-2a's expected
+head) presupposes they exist, and the tombstone a deletion
+would owe has no surviving chain to stand in: chains here
+are per-tenant, and writing the tombstone into another
+tenant's chain leaks existence across the boundary §3
+guards. So the kernel's answer is archival, and the archive
+receipt is the tombstone — in the tenant's own chain,
+naming the actor, sealing what follows.
+
+The seal is the design's centre. Archival is an ordinary
+revision-checked command (`ArchiveTenant`, the
+`tenant.archive` capability, receipted) — but the denial an
+archived tenant gives every later mutation is deliberately
+*unreceipted*, the one unreceipted denial besides stage 1's.
+A receipted denial would append, and every refused attempt
+would move the head the archive receipt just fixed; an
+auditor holding the archive-moment head could never verify
+the export again. Unreceipted, the invariant is exact: from
+the archive receipt until an unarchival, the tenant's
+export and head do not move, whatever is attempted. Reads
+and exports were never gated — archival freezes mutation,
+not evidence. Journal: followup-tenant-lifecycle.md;
+receipts f5-001…f5-003.
+
+Interesting:
+The completeness question splits by shape, and my first
+two-tenant test tripped on it: `verify_chain_against_head`
+is for exports that *are* a whole chain. A tenant export in
+a multi-tenant store is a subsequence — global seqs, prev
+links into the shared chain — and its completeness
+expectation is the `ChainHead` count/head pair itself, with
+`verify_tenant_export` supplying consistency against the
+full chain. The pair together is the subsequence form of
+HR-2a's fix.
+
+Process note:
+The shared-index race took its cut from this lane too, in
+the mirror direction: I staged my hunks index-exactly, then
+committed with a pathspec — which records *worktree*
+content — so d005158 also carried follow-up 6's kernel.rs
+remainder and follow-up 7's mesh/receipt/lib re-verdict
+hunks (byte-identical, gates-passed; attribution corrected
+in the journal and f5-001, per the f9-004 precedent; no
+history rewritten). The lesson is now twice-proven in this
+repo: in a shared tree, both the index and the worktree are
+loaded weapons, and a lane's commit verb has to match where
+its changes actually live.
