@@ -63,6 +63,26 @@ pub enum ReceiptEvent {
     /// Phase 3: a held reservation was cancelled, releasing its
     /// seat.
     ReservationCancelled,
+    /// Phase 4: a resource kind was registered.
+    ResourceRegistered,
+    /// Phase 4: a need for a quantity of a resource was posted.
+    NeedPosted,
+    /// Phase 4: an offer of a quantity of a resource was posted.
+    OfferPosted,
+    /// Phase 4: an offer was accepted — the commitment and the
+    /// quantity claim against the offer are one act, one
+    /// receipt (the claim is inside the transaction, ST-03's
+    /// discipline applied to quantities).
+    OfferAccepted,
+    /// Phase 4: a commitment was fulfilled (delivered).
+    CommitmentFulfilled,
+    /// Phase 4: a commitment was cancelled, releasing its
+    /// claimed quantity back to the offer in the same
+    /// transaction.
+    CommitmentCancelled,
+    /// Phase 4: an inventory observation was recorded. Evidence
+    /// only: the act mutates no need, offer, or commitment.
+    ObservationRecorded,
     /// An authorized-context command was denied. Carries the reason
     /// in the receipt's `detail`.
     AuthorizationDenied,

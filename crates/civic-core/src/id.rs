@@ -49,6 +49,11 @@ id_type!(EventId);
 id_type!(ScheduleId);
 id_type!(OccurrenceId);
 id_type!(ReservationId);
+id_type!(ResourceId);
+id_type!(ResourceNeedId);
+id_type!(ResourceOfferId);
+id_type!(ResourceCommitmentId);
+id_type!(InventoryObservationId);
 
 /// Revision of a tenant-scoped entity. Starts at 1 on creation and
 /// increments by exactly 1 per committed mutation. Every mutation

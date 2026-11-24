@@ -41,6 +41,13 @@ pub enum DenyReason {
     /// denial is a fact about committed state, never about a
     /// stale read (ST-03).
     CapacityExhausted { entity: String, capacity: u32 },
+    /// An offer has less unclaimed quantity than an accept
+    /// requests (Phase 4). Like `CapacityExhausted`, the
+    /// remainder was computed inside the claim transaction
+    /// itself, so this denial is a fact about committed state,
+    /// never about a stale read — and the claim is never
+    /// partially applied.
+    QuantityExhausted { entity: String, remaining: u64 },
     /// Tenant configuration is invalid (e.g. admin role undefined).
     Configuration(String),
 }
