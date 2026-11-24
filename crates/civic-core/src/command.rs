@@ -14,10 +14,12 @@ use crate::events::MAX_OCCURRENCES;
 use crate::forms::{FileAttachment, FormFieldDefinition, ReviewDecision};
 use crate::id::{
     AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
-    InventoryObservationId, MembershipId, MilestoneId, OccurrenceId, OrganizationId, PersonId,
-    PlaceId, ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId,
-    ResourceOfferId, Revision, ScheduleId, SubmissionId, TenantId, WorkOrderId,
+    InventoryObservationId, MembershipId, MessageId, MilestoneId, NotificationPreferenceId,
+    OccurrenceId, OrganizationId, OutboxEntryId, PersonId, PlaceId, ProjectId, ReservationId,
+    ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId, Revision, ScheduleId,
+    SubmissionId, TenantId, WorkOrderId,
 };
+use crate::messaging::{NotificationChannel, NotificationClass};
 use crate::tenant::TenantConfiguration;
 use serde::{Deserialize, Serialize};
 
@@ -318,6 +320,88 @@ pub enum Command {
         grant: FileGrantId,
         expected_revision: Revision,
     },
+    SendMessage {
+        tenant: TenantId,
+        message: MessageId,
+        /// Who sends (subject-checked: a self-only capability
+        /// sends only its holder's messages). The sender is a
+        /// person — or an automation principal, which is how
+        /// "the system" authors a note (§8); there is no
+        /// anonymous or system sender value.
+        sender: PersonId,
+        /// Who receives. Non-empty, no duplicates (schema);
+        /// every recipient must exist in the tenant (kernel).
+        recipients: Vec<PersonId>,
+        /// May be empty (a chat-shaped message has no
+        /// subject); carried, never interpreted.
+        subject: String,
+        /// The content. Non-empty: a message with no body is
+        /// not a message.
+        body: String,
+    },
+    SetNotificationPreference {
+        tenant: TenantId,
+        preference: NotificationPreferenceId,
+        /// Whose consent this records (subject-checked: a
+        /// self-only capability sets only its holder's
+        /// preferences — consent is personal, and an
+        /// any-subject holder setting another's is an
+        /// administrative act the receipt names).
+        person: PersonId,
+        channel: NotificationChannel,
+        /// The category name (tenant vocabulary).
+        category: String,
+        /// The consent recorded: `true` = opt-in, `false` =
+        /// opt-out. Both are positive records.
+        opted_in: bool,
+        /// `None` records the first preference for this
+        /// (person, channel, category) — none may already
+        /// exist; `Some(r)` revises the named preference (its
+        /// revision must equal `r`). One entity per triple,
+        /// ever: consent has exactly one current value, with
+        /// its history on the receipt chain.
+        expected_revision: Option<Revision>,
+    },
+    QueueNotification {
+        tenant: TenantId,
+        entry: OutboxEntryId,
+        /// Who the notification addresses (subject-checked:
+        /// a self-only capability queues only its holder's
+        /// notifications; an automation queuing for a whole
+        /// tenant holds the any-subject form).
+        recipient: PersonId,
+        channel: NotificationChannel,
+        /// The category name (tenant vocabulary).
+        category: String,
+        /// Essential or optional — decides what preference
+        /// absence means (see `messaging::delivery_decision`).
+        class: NotificationClass,
+        subject: String,
+        body: String,
+        /// The message this notification is about, when it is
+        /// about one. Must exist in the tenant when named.
+        related_message: Option<MessageId>,
+        // Deliberately NO preference observation and NO
+        // expected revision of anything: the consent question
+        // is answered by the kernel, from committed state,
+        // inside this command's transaction. A client-side
+        // "they opted in, I checked" carried on the command
+        // would be the source's fail-open read wearing a
+        // typed costume (ST-05).
+    },
+    MarkDelivered {
+        tenant: TenantId,
+        entry: OutboxEntryId,
+        expected_revision: Revision,
+    },
+    MarkFailed {
+        tenant: TenantId,
+        entry: OutboxEntryId,
+        /// Why delivery failed. Required and non-empty: a
+        /// failure without a reason is not evidence.
+        reason: String,
+        expected_revision: Revision,
+    },
 }
 
 /// The capability a command requires: `(action, object_type)`.
@@ -368,6 +452,17 @@ pub const KNOWN_ACTIONS: &[(&str, &str)] = &[
     ("file.attach", "FileReference"),
     ("file.grant", "FileReference"),
     ("file.revoke", "FileReference"),
+    ("message.send", "Message"),
+    // No command requires this action: it is the read-side
+    // authority the kernel's message-privacy question checks
+    // (Phase 6, the Phase 5 read-question pattern). It lives
+    // in the table so role definitions may carry it and
+    // tenant policy may name it.
+    ("message.moderate", "Message"),
+    ("preference.set", "NotificationPreference"),
+    ("notification.queue", "OutboxEntry"),
+    ("notification.deliver", "OutboxEntry"),
+    ("notification.fail", "OutboxEntry"),
 ];
 
 pub fn object_type_for_action(action: &str) -> Option<&'static str> {
@@ -414,7 +509,12 @@ impl Command {
             | Command::ReviewSubmission { tenant, .. }
             | Command::AttachFile { tenant, .. }
             | Command::GrantFileAccess { tenant, .. }
-            | Command::RevokeFileAccess { tenant, .. } => tenant,
+            | Command::RevokeFileAccess { tenant, .. }
+            | Command::SendMessage { tenant, .. }
+            | Command::SetNotificationPreference { tenant, .. }
+            | Command::QueueNotification { tenant, .. }
+            | Command::MarkDelivered { tenant, .. }
+            | Command::MarkFailed { tenant, .. } => tenant,
         }
     }
 
@@ -456,6 +556,13 @@ impl Command {
             Command::AttachFile { .. } => ("file.attach", "FileReference"),
             Command::GrantFileAccess { .. } => ("file.grant", "FileReference"),
             Command::RevokeFileAccess { .. } => ("file.revoke", "FileReference"),
+            Command::SendMessage { .. } => ("message.send", "Message"),
+            Command::SetNotificationPreference { .. } => {
+                ("preference.set", "NotificationPreference")
+            }
+            Command::QueueNotification { .. } => ("notification.queue", "OutboxEntry"),
+            Command::MarkDelivered { .. } => ("notification.deliver", "OutboxEntry"),
+            Command::MarkFailed { .. } => ("notification.fail", "OutboxEntry"),
         };
         RequiredCapability {
             action,
@@ -940,6 +1047,76 @@ impl Command {
             Command::RevokeFileAccess { tenant, grant, .. } => {
                 non_empty("tenant id", tenant.as_str())?;
                 non_empty("grant id", grant.as_str())?;
+            }
+            Command::SendMessage {
+                tenant,
+                message,
+                sender,
+                recipients,
+                body,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("message id", message.as_str())?;
+                non_empty("sender id", sender.as_str())?;
+                if recipients.is_empty() {
+                    return Err("a message must name at least one recipient".to_string());
+                }
+                let mut seen: Vec<&str> = Vec::new();
+                for recipient in recipients {
+                    non_empty("recipient id", recipient.as_str())?;
+                    if seen.contains(&recipient.as_str()) {
+                        return Err(format!("recipient {recipient} named more than once"));
+                    }
+                    seen.push(recipient.as_str());
+                }
+                non_empty("message body", body)?;
+                // The subject is deliberately unchecked: it
+                // may be empty.
+            }
+            Command::SetNotificationPreference {
+                tenant,
+                preference,
+                person,
+                category,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("preference id", preference.as_str())?;
+                non_empty("person id", person.as_str())?;
+                non_empty("category", category)?;
+            }
+            Command::QueueNotification {
+                tenant,
+                entry,
+                recipient,
+                category,
+                body,
+                related_message,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("outbox entry id", entry.as_str())?;
+                non_empty("recipient id", recipient.as_str())?;
+                non_empty("category", category)?;
+                non_empty("notification body", body)?;
+                if let Some(m) = related_message {
+                    non_empty("related message id", m.as_str())?;
+                }
+            }
+            Command::MarkDelivered { tenant, entry, .. } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("outbox entry id", entry.as_str())?;
+            }
+            Command::MarkFailed {
+                tenant,
+                entry,
+                reason,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("outbox entry id", entry.as_str())?;
+                non_empty("failure reason", reason)?;
             }
         }
         Ok(())

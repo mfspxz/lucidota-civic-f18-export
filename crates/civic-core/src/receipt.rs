@@ -102,6 +102,26 @@ pub enum ReceiptEvent {
     FileAccessGranted,
     /// Phase 5: a file access grant was revoked.
     FileAccessRevoked,
+    /// Phase 6: a message was sent. The detail records the
+    /// sender and the recipient set.
+    MessageSent,
+    /// Phase 6: a notification preference was recorded (an
+    /// opt-in or an opt-out — both are positive records; the
+    /// detail says which).
+    NotificationPreferenceSet,
+    /// Phase 6: a notification was queued. The detail records
+    /// the suppression decision: `decision=pending` means the
+    /// consent question answered Send; `decision=suppressed`
+    /// records the reason — including a preference-read
+    /// Unknown, which is evidence on the receipt as well as
+    /// on the entry (ST-05).
+    NotificationQueued,
+    /// Phase 6: a delivery worker reported an outbox entry
+    /// delivered.
+    NotificationDelivered,
+    /// Phase 6: a delivery worker reported an outbox entry
+    /// failed, with the reason in the detail.
+    NotificationFailed,
     /// An authorized-context command was denied. Carries the reason
     /// in the receipt's `detail`.
     AuthorizationDenied,
