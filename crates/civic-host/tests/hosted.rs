@@ -190,6 +190,7 @@ fn reference_config() -> HostConfig {
         bindings,
         host_routes,
         bootstrap_grants,
+        stream_kinds: BTreeMap::new(),
     }
 }
 

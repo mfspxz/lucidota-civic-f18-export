@@ -56,6 +56,14 @@ impl HttpResponse {
         }
     }
 
+    pub fn html(status: u16, body: &str) -> Self {
+        Self {
+            status,
+            content_type: "text/html; charset=utf-8".to_string(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
     pub fn render(&self) -> Vec<u8> {
         let reason = match self.status {
             200 => "OK",

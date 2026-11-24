@@ -103,6 +103,36 @@
 //! no peer dialing, no discovery: a peer's operations arrive
 //! because someone presents them, and leave the same way —
 //! the transport moved; the exchange discipline did not.
+//!
+//! The rendered skin (follow-up 15) is the read surface one
+//! layer further out still: `GET /t/{tenant}/skin` serves
+//! follow-up 11's page — civic-skin's rendering of the
+//! tenant's projection — as this deployment's answer to
+//! "show me the community". The gates are the receipts
+//! export's, for the same reason: the page is a picture of
+//! the tenant's committed state drawn for a reader, so the
+//! caller must be a principal bound to the tenant it names,
+//! and the projection is computed as that reader (the
+//! published-content question inside it answers through the
+//! reader's own door, as it does for every reader). The
+//! handler takes the two snapshots — `CommunityView` and
+//! `RadioStream` — under the kernel lock through
+//! civic-project's `ReadView`, releases the lock, and only
+//! then renders: the lock's tenants are mutations and
+//! imports, not string building (follow-up 12's shape). The
+//! renderer receives the snapshots and nothing else — no
+//! read handle, no store, no kernel — so the skin's
+//! no-authority fence (its one dependency is the projection
+//! crate; the page carries no credential, accepts no input,
+//! and changes nothing) survives being served: a skin
+//! request appends no receipt and mutates no state, and is
+//! proven not to by test. The stream's curation — which
+//! document kinds the tenant's stream carries — is
+//! deployment configuration (`HostConfig::stream_kinds`),
+//! because the kinds are presentation data the kernel
+//! carries but never interprets; a tenant the configuration
+//! does not name curates nothing, which the projection
+//! itself calls a legitimate configuration, not an error.
 
 pub mod http;
 
@@ -114,6 +144,7 @@ use civic_core::{
     Repository, Request, SignedOp, TenantId,
 };
 use civic_organelle::{BindingDenial, DenyKind, ToolBinding, ToolRequest, TypedBinding};
+use civic_project::{ProjectionError, ReadView};
 use civic_store::{AppendLogStore, MemoryStore};
 use http::{HttpRequest, HttpResponse};
 use organelle_host::Host as OrganelleHost;
@@ -169,6 +200,15 @@ pub struct HostConfig {
     /// `tenant.create`), recorded by `Kernel::bind`.
     #[serde(default)]
     pub bootstrap_grants: Vec<CapabilityGrant>,
+    /// Per-tenant stream curation for the rendered skin:
+    /// tenant => the document kinds its curated stream
+    /// (civic-project's radio projection) carries. The kinds
+    /// are tenant presentation data — the World Pack names
+    /// them for a fixture; a deployment names them here, in
+    /// configuration, the same standing as `host_routes`.
+    /// A tenant absent from this map curates nothing.
+    #[serde(default)]
+    pub stream_kinds: BTreeMap<TenantId, Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,6 +262,10 @@ pub struct Host<S: Repository + Send + 'static> {
     /// `false` and the mesh routes answer 404, in exactly the
     /// way an undeclared tools surface does.
     mesh: bool,
+    /// The deployment's per-tenant stream curation, from
+    /// configuration: the document kinds the skin route
+    /// hands the radio projection for each tenant.
+    stream_kinds: BTreeMap<TenantId, Vec<String>>,
 }
 
 impl<S: Repository + Send + 'static> Host<S> {
@@ -386,6 +430,7 @@ impl<S: Repository + Send + 'static> Host<S> {
             host_routes: config.host_routes,
             tools,
             mesh: mesh_enabled,
+            stream_kinds: config.stream_kinds,
         })
     }
 
@@ -470,6 +515,7 @@ impl<S: Repository + Send + 'static> Host<S> {
         match route {
             ["commands"] => self.handle_commands(path_tenant, req, now),
             ["receipts"] => self.handle_receipts(path_tenant, req),
+            ["skin"] => self.handle_skin(path_tenant, req),
             ["content", document] => self.handle_content(path_tenant, document, req),
             ["tools", codon, op] => self.handle_tool(path_tenant, codon, op, req, now),
             ["mesh", "export"] => self.handle_mesh_export(path_tenant, req, query),
@@ -574,6 +620,80 @@ impl<S: Repository + Send + 'static> Host<S> {
             200,
             &serde_json::to_value(&receipts).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    /// The rendered skin (follow-up 15):
+    /// `GET /t/{tenant}/skin`.
+    ///
+    /// Follow-up 11's page, served. The gates are the
+    /// receipts export's, in its idiom (transport rules
+    /// stricter than the read they wrap, never wider): the
+    /// caller must be a principal bound to the tenant the
+    /// route names, answered from startup resolution state
+    /// before any lock is taken (follow-up 12). The
+    /// projection is then computed as that principal — the
+    /// reader whose door the published-content question
+    /// answers through — by civic-project's `ReadView`, an
+    /// immutable borrow of the kernel: the two snapshots
+    /// are taken under the lock and the lock is released
+    /// before civic-skin renders them, so rendering holds
+    /// no kernel time (the export's lesson, follow-up 12).
+    /// What crosses to the renderer is the snapshots and
+    /// nothing else — the skin's fence is a property of its
+    /// inputs, and serving does not widen them. A tenant
+    /// the kernel does not hold answers the kernel's own
+    /// `UnknownTenant` verdict, rendered by the host as it
+    /// renders every stage-1 denial: the host does not
+    /// pre-judge existence (Phase 8's rule), the projection
+    /// merely reports it first.
+    fn handle_skin(&self, path_tenant: Option<&str>, req: &HttpRequest) -> HttpResponse {
+        if req.method != "GET" {
+            return HttpResponse::json(405, &serde_json::json!({ "error": "method not allowed" }));
+        }
+        let tenant = match self.select_tenant(path_tenant, req) {
+            Ok(t) => t,
+            Err(reason) => return outcome_response(ExecutionOutcome::Denied(reason)),
+        };
+        let principal = match self.resolve_principal(req) {
+            None => return outcome_response(ExecutionOutcome::Denied(DenyReason::Unauthenticated)),
+            Some(p) => p,
+        };
+        if principal.bound_tenant.as_ref() != Some(&tenant) {
+            return outcome_response(ExecutionOutcome::Denied(
+                DenyReason::PrincipalBoundElsewhere,
+            ));
+        }
+        let kinds: &[String] = self
+            .stream_kinds
+            .get(&tenant)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        // Snapshots under the lock, rendering outside it.
+        // The view is a value the caller owns; nothing the
+        // renderer does can reach back through it.
+        let snapshots = {
+            let kernel = self.kernel.lock().expect("kernel lock");
+            let view = ReadView::new(&kernel);
+            match view.community_view(&tenant, Some(&principal)) {
+                Ok(community) => match view.radio_stream(&tenant, Some(&principal), kinds) {
+                    Ok(stream) => Ok((community, stream)),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            }
+        };
+        match snapshots {
+            Ok((community, stream)) => {
+                HttpResponse::html(200, &civic_skin::render_page(&community, &stream))
+            }
+            Err(ProjectionError::UnknownTenant(_)) => {
+                outcome_response(ExecutionOutcome::Denied(DenyReason::UnknownTenant))
+            }
+            Err(ProjectionError::Store(e)) => HttpResponse::json(
+                503,
+                &serde_json::json!({ "error": format!("skin projection unavailable: {e}") }),
+            ),
+        }
     }
 
     /// One mesh export (follow-up 14):

@@ -158,6 +158,7 @@ fn local_config() -> HostConfig {
         bindings,
         host_routes: BTreeMap::new(),
         bootstrap_grants: vec![operator_grant()],
+        stream_kinds: BTreeMap::new(),
     }
 }
 

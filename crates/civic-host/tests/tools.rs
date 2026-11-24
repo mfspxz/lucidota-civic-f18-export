@@ -183,6 +183,7 @@ fn config() -> HostConfig {
                 tool_cap(None, ObjectScope::Specific("doc-1".to_string())),
             ),
         ],
+        stream_kinds: BTreeMap::new(),
     }
 }
 
