@@ -8,8 +8,9 @@ code existed and every entry was UNKNOWN. **Phase 1 update
 (2026-11-24): ST-01, ST-02, ST-06, ST-07, ST-09 are now PROVEN** —
 each carries a PHASE 1 EVIDENCE block naming its passing test.
 **Phase 3 update (2026-11-24): ST-03 is now PROVEN** — see its
-PHASE 3 EVIDENCE block. ST-04, ST-05, ST-08 remain UNKNOWN
-(later phases).
+PHASE 3 EVIDENCE block. **Phase 5 update (2026-11-24): ST-04 is
+now PROVEN** — see its PHASE 5 EVIDENCE block. ST-05, ST-08
+remain UNKNOWN (later phases).
 Source-side fixes (where the reference app already repaired
 itself) are noted as such and do not change the target state.
 
@@ -196,7 +197,45 @@ RECEIPT
 conversion-ledger `secaut-005`; autopsy F-04. (Source-side fix
 exists; target invariant unproven.)
 
-STATE: UNKNOWN
+PHASE 5 EVIDENCE (2026-11-24)
+The named test exists and passes
+(crates/civic-store/tests/forms.rs), and the invariant it
+proves is stronger than the Phase 0 sketch above: there is
+no object URL to fetch. A `FileReference` is a typed handle —
+owner, tenant, content digest, binding — with no URL field,
+no public-read path, and no visibility setting: the
+`FileVisibility` enum has exactly one variant (`Private`),
+no command takes a visibility, and no configuration names
+one, so there is no public state for a tenant file to land
+in (§29: private file protection is not configurable
+because the type gives configuration nothing to set). The
+test asserts the serialised reference contains no URL-shaped
+field or value, then runs the only access path that exists —
+the kernel's `file_access` question, answered from ownership
+and explicit `FileAccessGrant`s: unauthenticated →
+Deny(Unauthenticated); a fellow tenant member with no grant
+→ Deny(FileAccessDenied); the tenant's reviewer (whose
+capability reads submission *answers*) → Deny(FileAccessDenied)
+— reading answers is not file access; the owner → Granted;
+after an explicit grant → Granted; after revocation →
+Deny(FileAccessDenied) again; the same reference id asked
+under another tenant → BoundaryViolation. Grants are
+created/revoked only through the pipeline by the owner or an
+any-subject capability holder, are receipted
+(FileAccessGranted / FileAccessRevoked), and revocation is a
+revisioned state transition, never a deletion — the history
+of who had access survives the access. The grant record
+being unreadable yields Unknown, and Unknown grants nothing.
+Workspace at the time of the run: 51/51 tests green, fmt +
+clippy clean. Conversion receipts: `p5-001`…`p5-005`;
+commits `2afb976`, `3095ff6`, `7f80034`, `c244281`,
+`0387309`, `41ed276`. Honest boundary: the core stores
+references, never bytes — a storage adapter serving content
+behind a `Granted` verdict is deployment machinery (Phases
+8–9), and its obligation to check the verdict is an adapter
+contract, not something this phase's tests can reach.
+
+STATE: PROVEN
 
 ---
 

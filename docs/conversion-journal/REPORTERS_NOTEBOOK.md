@@ -259,3 +259,75 @@ typed; neither is a silent overwrite; but a future reader of
 the ST-06 evidence should not expect a Conflict receipt from
 a terminal-state race. The test asserts the exact shape,
 tightened in `542c0a2` after the loose version passed.
+
+## Phase 5 — forms, submissions, private files (2026-11-24)
+
+Security:
+F-04 did not get a check, a policy, or a bucket flag. It got
+a type with one variant. The source's bug needed a *choice*
+— a visibility default a feature migration could pick
+wrong — and `FileVisibility` offers no choice to pick:
+`Private` is the only value, no command carries one, no
+configuration names one. The named test's most important
+assertion is not a denial; it is that the serialised
+reference contains no URL-shaped field at all. You cannot
+leak what the type cannot hold. That is the §19 category at
+its purest: the architecture makes the bug unrepresentable,
+not unlikely.
+
+Interesting:
+Five phases in, the core grew its first read surface.
+Phases 1–4 reads were projections over the store, and no
+privacy rule rode on them; the moment answers became
+private data, "hand the client the store and trust it to
+filter" stopped being an architecture. `file_access` and
+`submission_answers` are kernel questions with typed
+outcomes, and the outcome type keeps four facts apart that
+list endpoints usually collapse into one empty response:
+granted, denied, not-found, boundary violation. The denial
+being *typed* is the feature — a member who cannot see an
+application learns that they cannot see it, not that it
+isn't there.
+
+Interesting:
+A capability means two things at a read and at a mutation,
+and both are correct. `Capability::permits` refuses
+ReadOnly outright — it guards mutations, where ReadOnly
+must never authorise. The submission read predicate over
+the same capabilities accepts a ReadOnly review capability
+for the read while the pipeline still refuses it the
+ReviewSubmission mutation. One capability, two questions;
+the mistake would have been forcing one predicate to answer
+both.
+
+Interesting:
+Review does not mint membership. The source's approval did
+— one status flip and you were a member — and autopsy row 5
+records it as the flow. The kernel keeps ReviewDecision a
+state transition on the submission and leaves the minting
+to a second, separately receipted GrantMembership the
+client composes. It costs the join flow one extra command
+and buys it an honest chain: two acts, two receipts, and
+either can be inspected without the other pretending to
+have happened.
+
+Bad result:
+My first test fixture assumed the file's owner could grant
+access by ownership alone, capability-free. The pipeline
+denied it at stage 4, correctly: §24 has no ownership
+bypass, and ownership's proper place is the subject scope
+that confines the grant capability to your own files. The
+fixture learned what the architecture believes — authority
+is capabilities all the way down, and "mine" is a scope,
+not a skeleton key. Recorded because I wrote the wrong
+mental model into a fixture before the kernel corrected it,
+which is the experiment working on its author.
+
+Interesting:
+FormRevision ids are derived — `{form}#rev-{n}` — the
+occurrence-id rule from Phase 3, a second time. And a need
+from Phase 4 stayed unbuilt here on purpose: nothing in
+this phase deletes a file reference, because deletion is
+the irreversible act and no tenant has yet forced its
+semantics. The core's silences are starting to be as
+deliberate as its commands.
