@@ -20,6 +20,7 @@ use crate::capability::{
     Capability, CapabilityGrant, CapabilityRequest, MembershipState, ObjectScope, SubjectScope,
 };
 use crate::command::{object_type_for_action, Command, Request};
+use crate::content::{content_revision_id, ContentDocument, ContentRevision, PublicationState};
 use crate::domain::{
     Assignment, AssignmentState, Dependency, Milestone, MilestoneState, WorkOrder, WorkOrderState,
 };
@@ -31,7 +32,10 @@ use crate::forms::{
     FileAttachment, FileGrantState, FileReference, FileVisibility, FormDefinition, FormRevision,
     ReviewDecision, Submission, SubmissionState,
 };
-use crate::id::{FileReferenceId, MessageId, PersonId, Revision, RoleId, SubmissionId, TenantId};
+use crate::id::{
+    ContentDocumentId, FileReferenceId, MessageId, PersonId, Revision, RoleId, SubmissionId,
+    TenantId,
+};
 use crate::identity::AuthenticatedPrincipal;
 use crate::messaging::{
     delivery_decision, Message, NotificationPreference, OutboxEntry, OutboxState,
@@ -394,6 +398,198 @@ impl<S: Repository> Kernel<S> {
             ReadOutcome::Denied(DenyReason::MissingCapability {
                 action: "message.moderate".to_string(),
             })
+        }
+    }
+
+    /// The published-content question (Phase 7): what body do
+    /// readers see for this document?
+    ///
+    /// Answered from the publish pointer alone. While the
+    /// document stands Published, the answer is exactly the
+    /// [`ContentRevision`] the pointer names — a later revision
+    /// an editor has already minted is *not* the answer, and
+    /// no read path reaches it through this question. While the
+    /// document is a Draft or Withdrawn, the answer is a typed
+    /// `InvalidState` denial: "not published" is a fact about
+    /// the document, stated as one — never an empty result a
+    /// client could mistake for a missing document, and never
+    /// the draft body leaking through the reader's door.
+    ///
+    /// Any authenticated principal of the tenant may ask:
+    /// publication is the act that makes content the tenant's
+    /// to read. (A deployment that wants a narrower readership
+    /// models it as a separate tenant or a private document
+    /// read through the draft question — publication here
+    /// means what it says.)
+    pub fn published_content(
+        &self,
+        tenant: &TenantId,
+        document: &ContentDocumentId,
+        principal: Option<&AuthenticatedPrincipal>,
+    ) -> ReadOutcome<ContentRevision> {
+        if let Err(e) = self.read_context(tenant, principal) {
+            return e.into_outcome();
+        }
+        let doc = match self.store.get_document(tenant, document) {
+            Ok(Some(d)) => d,
+            Ok(None) => match self.store.locate_document(document) {
+                Ok(Some(other)) => {
+                    return ReadOutcome::BoundaryViolation(BoundaryViolation {
+                        entity: format!("document {document}"),
+                        entity_tenant: other,
+                        context_tenant: tenant.clone(),
+                    })
+                }
+                Ok(None) => {
+                    return ReadOutcome::Denied(DenyReason::NotFound {
+                        entity: format!("document {document}"),
+                    })
+                }
+                Err(e) => {
+                    return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+                }
+            },
+            Err(e) => {
+                return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        };
+        let published = match doc.state {
+            PublicationState::Published => match doc.published_revision {
+                Some(n) => n,
+                // A Published document with no pointer is a
+                // store inconsistency, not a client error:
+                // Unknown, and Unknown grants nothing (§23).
+                None => {
+                    return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                        "document {document} is Published with no publish pointer"
+                    )))
+                }
+            },
+            PublicationState::Draft => {
+                return ReadOutcome::Denied(DenyReason::InvalidState {
+                    entity: format!("document {document}"),
+                    detail: "document is a draft; nothing is published".to_string(),
+                })
+            }
+            PublicationState::Withdrawn => {
+                return ReadOutcome::Denied(DenyReason::InvalidState {
+                    entity: format!("document {document}"),
+                    detail: "document is withdrawn; its last-published revision is \
+                             history, not current content"
+                        .to_string(),
+                })
+            }
+        };
+        match self
+            .store
+            .get_content_revision(tenant, &content_revision_id(document, published))
+        {
+            Ok(Some(r)) => ReadOutcome::Granted(r),
+            Ok(None) => ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                "document {document} published revision {published} missing"
+            ))),
+            Err(e) => ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}"))),
+        }
+    }
+
+    /// The draft-content question (Phase 7): may this principal
+    /// read this document's *current* body — the latest minted
+    /// revision, published or not?
+    ///
+    /// Exactly two yeses exist: the author, and a principal
+    /// holding the tenant's `content.review` capability (a
+    /// reviewer reads what they may review and publish).
+    /// Everyone else — authenticated, capable in other
+    /// respects, a fellow member of the same tenant — receives
+    /// a typed `MissingCapability` denial. Not an empty result:
+    /// "you may not see this draft" and "there is nothing to
+    /// see" are different facts, and conflating them is how
+    /// unpublished content leaks through list endpoints (the
+    /// Phase 5 rule, applied to content).
+    ///
+    /// The capability predicate is read-shaped, as in
+    /// `message_content`: a ReadOnly review capability
+    /// authorises this read; no command requires
+    /// `content.review`, so the mutation-shaped `permits`
+    /// never sees it.
+    pub fn document_content(
+        &self,
+        tenant: &TenantId,
+        document: &ContentDocumentId,
+        principal: Option<&AuthenticatedPrincipal>,
+        now: i64,
+    ) -> ReadOutcome<(ContentDocument, ContentRevision)> {
+        let principal = match self.read_context(tenant, principal) {
+            Ok(p) => p,
+            Err(e) => return e.into_outcome(),
+        };
+        let doc = match self.store.get_document(tenant, document) {
+            Ok(Some(d)) => d,
+            Ok(None) => match self.store.locate_document(document) {
+                Ok(Some(other)) => {
+                    return ReadOutcome::BoundaryViolation(BoundaryViolation {
+                        entity: format!("document {document}"),
+                        entity_tenant: other,
+                        context_tenant: tenant.clone(),
+                    })
+                }
+                Ok(None) => {
+                    return ReadOutcome::Denied(DenyReason::NotFound {
+                        entity: format!("document {document}"),
+                    })
+                }
+                Err(e) => {
+                    return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+                }
+            },
+            Err(e) => {
+                return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
+            }
+        };
+        if principal.person_id != doc.author {
+            let effective = match self.effective_capabilities(tenant, &principal.person_id) {
+                Ok(c) => c,
+                Err(e) => {
+                    return ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                        "{e:?}"
+                    )))
+                }
+            };
+            let permitted = effective.iter().any(|c| {
+                c.action == "content.review"
+                    && c.object_type == "ContentDocument"
+                    && c.tenant_scope == *tenant
+                    && c.expiry.is_none_or(|e| now < e)
+                    && match &c.object_scope {
+                        ObjectScope::Any => true,
+                        ObjectScope::Specific(id) => id == document.as_str(),
+                    }
+                    && match &c.subject_scope {
+                        SubjectScope::Any => true,
+                        // SelfOnly reaches only the principal's
+                        // own documents — and the author case
+                        // returned above, so here it permits
+                        // nothing.
+                        SubjectScope::SelfOnly => false,
+                        SubjectScope::SpecificPerson(p) => principal.person_id == *p,
+                    }
+            });
+            if !permitted {
+                return ReadOutcome::Denied(DenyReason::MissingCapability {
+                    action: "content.review".to_string(),
+                });
+            }
+        }
+        match self
+            .store
+            .get_content_revision(tenant, &content_revision_id(document, doc.current_revision))
+        {
+            Ok(Some(r)) => ReadOutcome::Granted((doc, r)),
+            Ok(None) => ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                "document {document} current revision {} missing",
+                doc.current_revision
+            ))),
+            Err(e) => ReadOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}"))),
         }
     }
 
@@ -3340,6 +3536,268 @@ impl<S: Repository> Kernel<S> {
                     &detail,
                 )
             }
+            Command::CreateDocument {
+                document,
+                kind,
+                title,
+                author,
+                sections,
+                ..
+            } => {
+                let _a: crate::identity::Person = load!(
+                    self.store.get_person(tenant_id, author),
+                    self.store.locate_person(author),
+                    format!("person {author}")
+                );
+                if let Ok(Some(_)) = self.store.get_document(tenant_id, document) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("document {document}"),
+                        },
+                        now,
+                    );
+                }
+                // Mint the body before the document points at
+                // it: a document whose first revision is missing
+                // would be a draft nothing can read, while an
+                // orphaned ContentRevision is inert data no read
+                // path reaches (every read goes through the
+                // document). The DefineForm order, Phase 5.
+                let revision = ContentRevision {
+                    id: content_revision_id(document, 1),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    document: document.clone(),
+                    content_revision: 1,
+                    sections: sections.clone(),
+                    revised_by: principal.person_id.clone(),
+                    revised_at: now,
+                };
+                if let Err(e) = self.store.commit_content_revision(None, revision) {
+                    return self.map_store_error(e, "content revision");
+                }
+                let entity = ContentDocument {
+                    id: document.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    kind: kind.clone(),
+                    title: title.clone(),
+                    author: author.clone(),
+                    current_revision: 1,
+                    published_revision: None,
+                    state: PublicationState::Draft,
+                    created_at: now,
+                    updated_at: now,
+                };
+                if let Err(e) = self.store.commit_document(None, entity) {
+                    return self.map_store_error(e, "document");
+                }
+                self.executed(
+                    ReceiptEvent::DocumentCreated,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    document.as_str(),
+                    1,
+                    now,
+                    &format!(
+                        "kind={kind} author={author} sections={}",
+                        sections.len()
+                    ),
+                )
+            }
+            Command::ReviseDocument {
+                document,
+                sections,
+                expected_revision,
+                ..
+            } => {
+                let mut doc: ContentDocument = load!(
+                    self.store.get_document(tenant_id, document),
+                    self.store.locate_document(document),
+                    format!("document {document}")
+                );
+                subject_check!(Some(&doc.author));
+                // The revision check comes BEFORE anything is
+                // minted: a stale editor's attempt leaves no
+                // orphan revision behind, and the conflict names
+                // the revision the winning editor created.
+                if doc.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("document {document}"),
+                        expected: expected_revision.0,
+                        actual: doc.revision.0,
+                    });
+                }
+                let n = doc.current_revision + 1;
+                let revision = ContentRevision {
+                    id: content_revision_id(document, n),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    document: document.clone(),
+                    content_revision: n,
+                    sections: sections.clone(),
+                    revised_by: principal.person_id.clone(),
+                    revised_at: now,
+                };
+                if let Err(e) = self.store.commit_content_revision(None, revision) {
+                    return self.map_store_error(e, "content revision");
+                }
+                doc.current_revision = n;
+                doc.revision = doc.revision.next();
+                doc.updated_at = now;
+                let new_rev = doc.revision.0;
+                if let Err(e) = self.store.commit_document(Some(*expected_revision), doc) {
+                    return self.map_store_error(e, "document");
+                }
+                self.executed(
+                    ReceiptEvent::DocumentRevised,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    document.as_str(),
+                    new_rev,
+                    now,
+                    &format!("content_revision={n} sections={}", sections.len()),
+                )
+            }
+            Command::PublishDocument {
+                document,
+                content_revision,
+                expected_revision,
+                ..
+            } => {
+                let mut doc: ContentDocument = load!(
+                    self.store.get_document(tenant_id, document),
+                    self.store.locate_document(document),
+                    format!("document {document}")
+                );
+                subject_check!(Some(&doc.author));
+                if doc.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("document {document}"),
+                        expected: expected_revision.0,
+                        actual: doc.revision.0,
+                    });
+                }
+                if *content_revision > doc.current_revision {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("document {document}"),
+                            detail: format!(
+                                "content revision {content_revision} does not exist; \
+                                 the latest minted revision is {}",
+                                doc.current_revision
+                            ),
+                        },
+                        now,
+                    );
+                }
+                // The named revision must be on record, not
+                // merely in range: a gap in the revision record
+                // is a store inconsistency, and publishing a
+                // pointer at a missing body would hand readers
+                // an Unknown — refuse it here instead (the
+                // SubmitForm pinned-revision discipline).
+                match self
+                    .store
+                    .get_content_revision(tenant_id, &content_revision_id(document, *content_revision))
+                {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(
+                            format!(
+                                "document {document} content revision {content_revision} missing"
+                            ),
+                        ))
+                    }
+                    Err(e) => return self.unknown_store(e),
+                }
+                doc.published_revision = Some(*content_revision);
+                doc.state = PublicationState::Published;
+                doc.revision = doc.revision.next();
+                doc.updated_at = now;
+                let new_rev = doc.revision.0;
+                if let Err(e) = self.store.commit_document(Some(*expected_revision), doc) {
+                    return self.map_store_error(e, "document");
+                }
+                self.executed(
+                    ReceiptEvent::DocumentPublished,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    document.as_str(),
+                    new_rev,
+                    now,
+                    &format!("content_revision={content_revision}"),
+                )
+            }
+            Command::WithdrawDocument {
+                document,
+                expected_revision,
+                ..
+            } => {
+                let mut doc: ContentDocument = load!(
+                    self.store.get_document(tenant_id, document),
+                    self.store.locate_document(document),
+                    format!("document {document}")
+                );
+                subject_check!(Some(&doc.author));
+                if doc.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("document {document}"),
+                        expected: expected_revision.0,
+                        actual: doc.revision.0,
+                    });
+                }
+                if doc.state != PublicationState::Published {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("document {document}"),
+                            detail: format!(
+                                "state {:?} is not Published; only a published document \
+                                 can be withdrawn",
+                                doc.state
+                            ),
+                        },
+                        now,
+                    );
+                }
+                // The last-published revision stays on the
+                // record: withdrawal changes what readers see
+                // now, not what was public then.
+                let last = doc.published_revision;
+                doc.state = PublicationState::Withdrawn;
+                doc.revision = doc.revision.next();
+                doc.updated_at = now;
+                let new_rev = doc.revision.0;
+                if let Err(e) = self.store.commit_document(Some(*expected_revision), doc) {
+                    return self.map_store_error(e, "document");
+                }
+                self.executed(
+                    ReceiptEvent::DocumentWithdrawn,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    document.as_str(),
+                    new_rev,
+                    now,
+                    &format!(
+                        "last_published_revision={}",
+                        last.map(|n| n.to_string())
+                            .unwrap_or_else(|| "none".to_string())
+                    ),
+                )
+            }
             Command::CreateTenant { .. } => {
                 unreachable!("CreateTenant handled by its own path")
             }
@@ -3539,6 +3997,10 @@ fn command_object_id(cmd: &Command) -> String {
         Command::QueueNotification { entry, .. } => entry.to_string(),
         Command::MarkDelivered { entry, .. } => entry.to_string(),
         Command::MarkFailed { entry, .. } => entry.to_string(),
+        Command::CreateDocument { document, .. } => document.to_string(),
+        Command::ReviseDocument { document, .. } => document.to_string(),
+        Command::PublishDocument { document, .. } => document.to_string(),
+        Command::WithdrawDocument { document, .. } => document.to_string(),
     }
 }
 
@@ -3583,6 +4045,7 @@ fn command_carried_subject(cmd: &Command) -> Option<&PersonId> {
         Command::SendMessage { sender, .. } => Some(sender),
         Command::SetNotificationPreference { person, .. } => Some(person),
         Command::QueueNotification { recipient, .. } => Some(recipient),
+        Command::CreateDocument { author, .. } => Some(author),
         // MarkDelivered / MarkFailed carry no subject on their
         // face: their subject (the entry's recipient) lives in
         // state and is checked in the kernel-authorization
@@ -3591,6 +4054,10 @@ fn command_carried_subject(cmd: &Command) -> Option<&PersonId> {
         // carry no subject on their face: their subjects (the
         // submitter, the file's owner) live in state and are
         // checked in the kernel-authorization stage.
+        // ReviseDocument / PublishDocument / WithdrawDocument
+        // carry no subject on their face: their subject (the
+        // document's author) lives in state and is checked in
+        // the kernel-authorization stage.
         _ => None,
     }
 }
