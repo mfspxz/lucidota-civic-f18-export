@@ -18,7 +18,9 @@
 
 use crate::capability::{Capability, CapabilityGrant, CapabilityRequest, MembershipState};
 use crate::command::{object_type_for_action, Command, Request};
-use crate::domain::{Assignment, AssignmentState, WorkOrder, WorkOrderState};
+use crate::domain::{
+    Assignment, AssignmentState, Dependency, Milestone, MilestoneState, WorkOrder, WorkOrderState,
+};
 use crate::id::{PersonId, Revision, RoleId, TenantId};
 use crate::identity::AuthenticatedPrincipal;
 use crate::policy::PolicyOutcome;
@@ -76,6 +78,21 @@ impl<S: Repository> Kernel<S> {
 
     pub fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
         self.store.receipts()
+    }
+
+    /// Export one tenant's receipts, in chain order. The chain is
+    /// global to the store (tenants interleave by sequence); an
+    /// export is the tenant's subsequence of it, verifiable
+    /// against the full chain with
+    /// `receipt::verify_tenant_export`. Export is a read: it
+    /// appends nothing and mutates nothing.
+    pub fn export_receipts(&self, tenant: &TenantId) -> Result<Vec<Receipt>, StoreError> {
+        Ok(self
+            .store
+            .receipts()?
+            .into_iter()
+            .filter(|r| &r.tenant == tenant)
+            .collect())
     }
 
     /// Execute one typed command through the pipeline.
@@ -710,6 +727,7 @@ impl<S: Repository> Kernel<S> {
                     work_order: work_order.clone(),
                     assignee: assignee.clone(),
                     state: AssignmentState::Offered,
+                    resolution_note: None,
                 };
                 if let Err(e) = self.store.commit_assignment(None, entity) {
                     return self.map_store_error(e, "assignment");
@@ -778,6 +796,73 @@ impl<S: Repository> Kernel<S> {
                     "",
                 )
             }
+            Command::DeclineAssignment {
+                assignment,
+                expected_revision,
+                reason,
+                ..
+            } => {
+                let mut a: Assignment = load!(
+                    self.store.get_assignment(tenant_id, assignment),
+                    self.store.locate_assignment(assignment),
+                    format!("assignment {assignment}")
+                );
+                subject_check!(Some(&a.assignee));
+                if a.state != AssignmentState::Offered {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("assignment {assignment}"),
+                            detail: format!("state {:?} is not Offered", a.state),
+                        },
+                        now,
+                    );
+                }
+                if a.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("assignment {assignment}"),
+                        expected: expected_revision.0,
+                        actual: a.revision.0,
+                    });
+                }
+                // Declining releases the work (the source's
+                // suspension semantics, autopsy row 8, applied to
+                // the assignment itself): the work order returns
+                // to Open and may be offered to someone else.
+                let mut wo: WorkOrder = load!(
+                    self.store.get_work_order(tenant_id, &a.work_order),
+                    self.store.locate_work_order(&a.work_order),
+                    format!("work order {}", a.work_order)
+                );
+                let a_rev = a.revision;
+                a.state = AssignmentState::Declined;
+                a.resolution_note = Some(reason.clone());
+                a.revision = a.revision.next();
+                let new_rev = a.revision.0;
+                if let Err(e) = self.store.commit_assignment(Some(a_rev), a) {
+                    return self.map_store_error(e, "assignment");
+                }
+                if wo.state == WorkOrderState::Assigned {
+                    let wo_rev = wo.revision;
+                    wo.state = WorkOrderState::Open;
+                    wo.revision = wo.revision.next();
+                    if let Err(e) = self.store.commit_work_order(Some(wo_rev), wo) {
+                        return self.map_store_error(e, "work order");
+                    }
+                }
+                self.executed(
+                    ReceiptEvent::AssignmentDeclined,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    assignment.as_str(),
+                    new_rev,
+                    now,
+                    &format!("reason={reason}"),
+                )
+            }
             Command::CompleteWorkOrder {
                 work_order,
                 assignment,
@@ -838,6 +923,39 @@ impl<S: Repository> Kernel<S> {
                         actual: wo.revision.0,
                     });
                 }
+                // Dependency gate: work with an incomplete blocker
+                // cannot complete. The gate reads the tenant's
+                // whole edge set; a blocker counts as complete
+                // when it is Completed or Verified.
+                let edges = match self.store.dependencies_in_tenant(tenant_id) {
+                    Ok(d) => d,
+                    Err(e) => return self.unknown_store(e),
+                };
+                for edge in edges.iter().filter(|d| &d.blocked == work_order) {
+                    let blocker: WorkOrder = load!(
+                        self.store.get_work_order(tenant_id, &edge.blocker),
+                        self.store.locate_work_order(&edge.blocker),
+                        format!("work order {}", edge.blocker)
+                    );
+                    if !matches!(
+                        blocker.state,
+                        WorkOrderState::Completed | WorkOrderState::Verified
+                    ) {
+                        return self.deny_receipted(
+                            tenant_id,
+                            Some(principal),
+                            cmd,
+                            DenyReason::InvalidState {
+                                entity: format!("work order {work_order}"),
+                                detail: format!(
+                                    "blocked by work order {} in state {:?}",
+                                    edge.blocker, blocker.state
+                                ),
+                            },
+                            now,
+                        );
+                    }
+                }
                 let a_rev = a.revision;
                 a.state = AssignmentState::Completed;
                 a.revision = a.revision.next();
@@ -890,6 +1008,25 @@ impl<S: Repository> Kernel<S> {
                         actual: wo.revision.0,
                     });
                 }
+                // Verifying the work verifies the assignment that
+                // did it: the completed assignment transitions to
+                // Verified in the same act, under the same receipt
+                // (§34 has one verification event, not two).
+                let history = match self.store.assignments_for_work_order(tenant_id, work_order) {
+                    Ok(h) => h,
+                    Err(e) => return self.unknown_store(e),
+                };
+                if let Some(mut done) = history
+                    .into_iter()
+                    .find(|x| x.state == AssignmentState::Completed)
+                {
+                    let done_rev = done.revision;
+                    done.state = AssignmentState::Verified;
+                    done.revision = done.revision.next();
+                    if let Err(e) = self.store.commit_assignment(Some(done_rev), done) {
+                        return self.map_store_error(e, "assignment");
+                    }
+                }
                 wo.state = WorkOrderState::Verified;
                 wo.revision = wo.revision.next();
                 let new_rev = wo.revision.0;
@@ -902,6 +1039,305 @@ impl<S: Repository> Kernel<S> {
                     principal,
                     cmd,
                     work_order.as_str(),
+                    new_rev,
+                    now,
+                    "",
+                )
+            }
+            Command::RejectAssignment {
+                assignment,
+                expected_revision,
+                reason,
+                ..
+            } => {
+                let mut a: Assignment = load!(
+                    self.store.get_assignment(tenant_id, assignment),
+                    self.store.locate_assignment(assignment),
+                    format!("assignment {assignment}")
+                );
+                if a.state != AssignmentState::Completed {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("assignment {assignment}"),
+                            detail: format!("state {:?} is not Completed", a.state),
+                        },
+                        now,
+                    );
+                }
+                if a.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("assignment {assignment}"),
+                        expected: expected_revision.0,
+                        actual: a.revision.0,
+                    });
+                }
+                let mut wo: WorkOrder = load!(
+                    self.store.get_work_order(tenant_id, &a.work_order),
+                    self.store.locate_work_order(&a.work_order),
+                    format!("work order {}", a.work_order)
+                );
+                if wo.state != WorkOrderState::Completed {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("work order {}", a.work_order),
+                            detail: format!("state {:?} is not Completed", wo.state),
+                        },
+                        now,
+                    );
+                }
+                // Rejection sends the work back: the assignment is
+                // terminally Rejected with its reason, and the
+                // work order returns to Open to be re-offered —
+                // never silently re-completable by the rejected
+                // assignment.
+                let a_rev = a.revision;
+                a.state = AssignmentState::Rejected;
+                a.resolution_note = Some(reason.clone());
+                a.revision = a.revision.next();
+                let new_rev = a.revision.0;
+                if let Err(e) = self.store.commit_assignment(Some(a_rev), a) {
+                    return self.map_store_error(e, "assignment");
+                }
+                let wo_rev = wo.revision;
+                wo.state = WorkOrderState::Open;
+                wo.revision = wo.revision.next();
+                if let Err(e) = self.store.commit_work_order(Some(wo_rev), wo) {
+                    return self.map_store_error(e, "work order");
+                }
+                self.executed(
+                    ReceiptEvent::AssignmentRejected,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    assignment.as_str(),
+                    new_rev,
+                    now,
+                    &format!("reason={reason}"),
+                )
+            }
+            Command::AddDependency {
+                dependency,
+                from,
+                to,
+                kind,
+                ..
+            } => {
+                let _f: WorkOrder = load!(
+                    self.store.get_work_order(tenant_id, from),
+                    self.store.locate_work_order(from),
+                    format!("work order {from}")
+                );
+                let _t: WorkOrder = load!(
+                    self.store.get_work_order(tenant_id, to),
+                    self.store.locate_work_order(to),
+                    format!("work order {to}")
+                );
+                let (blocker, blocked) = kind.normalise(from, to);
+                if blocker == blocked {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("work order {blocker}"),
+                            detail: "a work order cannot depend on itself".to_string(),
+                        },
+                        now,
+                    );
+                }
+                if let Ok(Some(_)) = self.store.get_dependency(tenant_id, dependency) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("dependency {dependency}"),
+                        },
+                        now,
+                    );
+                }
+                let edges = match self.store.dependencies_in_tenant(tenant_id) {
+                    Ok(d) => d,
+                    Err(e) => return self.unknown_store(e),
+                };
+                if let Some(existing) = edges
+                    .iter()
+                    .find(|d| d.blocker == blocker && d.blocked == blocked)
+                {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("dependency {}", existing.id),
+                            detail: format!(
+                                "work order {blocker} already blocks work order {blocked}"
+                            ),
+                        },
+                        now,
+                    );
+                }
+                // A cycle is a set of work orders none of which can
+                // ever complete; refuse to construct one. The new
+                // edge blocker -> blocked closes a cycle iff
+                // `blocked` already reaches `blocker` along
+                // blocks-edges.
+                if dependency_reaches(&edges, &blocked, &blocker) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("dependency {dependency}"),
+                            detail: format!(
+                                "edge {blocker} blocks {blocked} would close a dependency cycle"
+                            ),
+                        },
+                        now,
+                    );
+                }
+                let entity = Dependency {
+                    id: dependency.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    blocker: blocker.clone(),
+                    blocked: blocked.clone(),
+                    declared_kind: *kind,
+                };
+                if let Err(e) = self.store.commit_dependency(None, entity) {
+                    return self.map_store_error(e, "dependency");
+                }
+                self.executed(
+                    ReceiptEvent::DependencyAdded,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    dependency.as_str(),
+                    1,
+                    now,
+                    &format!("blocker={blocker} blocked={blocked}"),
+                )
+            }
+            Command::RemoveDependency {
+                dependency,
+                expected_revision,
+                ..
+            } => {
+                let d: Dependency = load!(
+                    self.store.get_dependency(tenant_id, dependency),
+                    self.store.locate_dependency(dependency),
+                    format!("dependency {dependency}")
+                );
+                let removed_rev = d.revision.0;
+                let detail = format!("blocker={} blocked={}", d.blocker, d.blocked);
+                if let Err(e) =
+                    self.store
+                        .remove_dependency(tenant_id, dependency, *expected_revision)
+                {
+                    return self.map_store_error(e, "dependency");
+                }
+                self.executed(
+                    ReceiptEvent::DependencyRemoved,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    dependency.as_str(),
+                    removed_rev,
+                    now,
+                    &detail,
+                )
+            }
+            Command::CreateMilestone {
+                milestone,
+                project,
+                name,
+                ..
+            } => {
+                let _p: crate::domain::Project = load!(
+                    self.store.get_project(tenant_id, project),
+                    self.store.locate_project(project),
+                    format!("project {project}")
+                );
+                if let Ok(Some(_)) = self.store.get_milestone(tenant_id, milestone) {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::AlreadyExists {
+                            entity: format!("milestone {milestone}"),
+                        },
+                        now,
+                    );
+                }
+                let entity = Milestone {
+                    id: milestone.clone(),
+                    tenant: tenant_id.clone(),
+                    revision: Revision::initial(),
+                    project: project.clone(),
+                    name: name.clone(),
+                    state: MilestoneState::Open,
+                };
+                if let Err(e) = self.store.commit_milestone(None, entity) {
+                    return self.map_store_error(e, "milestone");
+                }
+                self.executed(
+                    ReceiptEvent::MilestoneCreated,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    milestone.as_str(),
+                    1,
+                    now,
+                    &format!("project={project}"),
+                )
+            }
+            Command::AchieveMilestone {
+                milestone,
+                expected_revision,
+                ..
+            } => {
+                let mut m: Milestone = load!(
+                    self.store.get_milestone(tenant_id, milestone),
+                    self.store.locate_milestone(milestone),
+                    format!("milestone {milestone}")
+                );
+                if m.state != MilestoneState::Open {
+                    return self.deny_receipted(
+                        tenant_id,
+                        Some(principal),
+                        cmd,
+                        DenyReason::InvalidState {
+                            entity: format!("milestone {milestone}"),
+                            detail: format!("state {:?} is not Open", m.state),
+                        },
+                        now,
+                    );
+                }
+                if m.revision != *expected_revision {
+                    return ExecutionOutcome::Conflict(RevisionConflict {
+                        entity: format!("milestone {milestone}"),
+                        expected: expected_revision.0,
+                        actual: m.revision.0,
+                    });
+                }
+                m.state = MilestoneState::Achieved;
+                m.revision = m.revision.next();
+                let new_rev = m.revision.0;
+                if let Err(e) = self.store.commit_milestone(Some(*expected_revision), m) {
+                    return self.map_store_error(e, "milestone");
+                }
+                self.executed(
+                    ReceiptEvent::MilestoneAchieved,
+                    tenant_id,
+                    principal,
+                    cmd,
+                    milestone.as_str(),
                     new_rev,
                     now,
                     "",
@@ -1075,9 +1511,40 @@ fn command_object_id(cmd: &Command) -> String {
         Command::CreateWorkOrder { work_order, .. } => work_order.to_string(),
         Command::AssignWorkOrder { work_order, .. } => work_order.to_string(),
         Command::AcceptAssignment { assignment, .. } => assignment.to_string(),
+        Command::DeclineAssignment { assignment, .. } => assignment.to_string(),
         Command::CompleteWorkOrder { work_order, .. } => work_order.to_string(),
         Command::VerifyWorkOrder { work_order, .. } => work_order.to_string(),
+        Command::RejectAssignment { assignment, .. } => assignment.to_string(),
+        Command::AddDependency { dependency, .. } => dependency.to_string(),
+        Command::RemoveDependency { dependency, .. } => dependency.to_string(),
+        Command::CreateMilestone { milestone, .. } => milestone.to_string(),
+        Command::AchieveMilestone { milestone, .. } => milestone.to_string(),
     }
+}
+
+/// Reachability along blocks-edges: does `from` reach `target`
+/// by following "X blocks Y" edges? Used to refuse cycles when
+/// adding a dependency: the graph stays acyclic by construction,
+/// so this walk always terminates.
+fn dependency_reaches(
+    edges: &[Dependency],
+    from: &crate::id::WorkOrderId,
+    target: &crate::id::WorkOrderId,
+) -> bool {
+    let mut seen: BTreeSet<&crate::id::WorkOrderId> = BTreeSet::new();
+    let mut frontier: Vec<&crate::id::WorkOrderId> = vec![from];
+    while let Some(node) = frontier.pop() {
+        if node == target {
+            return true;
+        }
+        if !seen.insert(node) {
+            continue;
+        }
+        for edge in edges.iter().filter(|d| &d.blocker == node) {
+            frontier.push(&edge.blocked);
+        }
+    }
+    false
 }
 
 /// The subject a command carries on its face, when it has one
