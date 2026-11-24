@@ -25,9 +25,7 @@ use civic_core::id::{
     Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 use civic_core::identity::{IdentityBinding, Person};
-use civic_core::messaging::{
-    Message, NotificationChannel, NotificationPreference, OutboxEntry,
-};
+use civic_core::messaging::{Message, NotificationChannel, NotificationPreference, OutboxEntry};
 use civic_core::receipt::Receipt;
 use civic_core::resources::{
     InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
@@ -118,6 +116,15 @@ pub struct MemoryStore {
     /// source modelled as consent — the same precedent as
     /// `advertising` above. No production path sets it.
     preference_read_failure: Option<String>,
+    /// Test-facing fault injection (Phase 6): when set,
+    /// `preference_for` returns a row naming a *different*
+    /// person than the one asked about — an incoherent read,
+    /// the wrong-row failure class (the source's tenant
+    /// fallback returned another community's data the same
+    /// way). Exists so the ST-05 test family can prove the
+    /// kernel treats a corrupt record as Unknown, never as
+    /// consent. No production path sets it.
+    preference_read_corrupt: bool,
 }
 
 impl MemoryStore {
@@ -144,6 +151,16 @@ impl MemoryStore {
     pub fn failing_preference_reads(message: &str) -> Self {
         Self {
             preference_read_failure: Some(message.to_string()),
+            ..Self::default()
+        }
+    }
+
+    /// A store whose `preference_for` returns an incoherent
+    /// row. See the field's comment: this is the ST-05 test's
+    /// corrupt preference store, not a deployment mode.
+    pub fn corrupt_preference_reads() -> Self {
+        Self {
+            preference_read_corrupt: true,
             ..Self::default()
         }
     }
@@ -1165,7 +1182,11 @@ impl MessageStore for MemoryStore {
         message: Message,
     ) -> Result<(), StoreError> {
         let k = key(&message.tenant, message.id.as_str());
-        check_commit(self.messages.get(&k).map(|m| m.revision), expected, "message")?;
+        check_commit(
+            self.messages.get(&k).map(|m| m.revision),
+            expected,
+            "message",
+        )?;
         self.messages.insert(k, message);
         Ok(())
     }
@@ -1196,6 +1217,23 @@ impl NotificationPreferenceStore for MemoryStore {
         channel: NotificationChannel,
         category: &str,
     ) -> Result<Option<NotificationPreference>, StoreError> {
+        if self.preference_read_corrupt {
+            // The wrong row: right tenant, channel, and
+            // category — someone else's consent. Whether the
+            // kernel mistakes this for the asker's preference
+            // is exactly what ST-05's corrupt-record test
+            // asks.
+            return Ok(Some(NotificationPreference {
+                id: NotificationPreferenceId::new("corrupt-row"),
+                tenant: tenant.clone(),
+                revision: Revision::initial(),
+                person: PersonId::new("not-the-asker"),
+                channel,
+                category: category.to_string(),
+                opted_in: true,
+                updated_at: 0,
+            }));
+        }
         self.preference_read(
             self.preferences
                 .values()
@@ -2317,8 +2355,7 @@ impl NotificationPreferenceStore for AppendLogStore {
         channel: NotificationChannel,
         category: &str,
     ) -> Result<Option<NotificationPreference>, StoreError> {
-        self.inner
-            .preference_for(tenant, person, channel, category)
+        self.inner.preference_for(tenant, person, channel, category)
     }
     fn preferences_for_person(
         &self,

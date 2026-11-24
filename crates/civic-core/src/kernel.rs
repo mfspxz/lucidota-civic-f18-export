@@ -31,9 +31,7 @@ use crate::forms::{
     FileAttachment, FileGrantState, FileReference, FileVisibility, FormDefinition, FormRevision,
     ReviewDecision, Submission, SubmissionState,
 };
-use crate::id::{
-    FileReferenceId, MessageId, PersonId, Revision, RoleId, SubmissionId, TenantId,
-};
+use crate::id::{FileReferenceId, MessageId, PersonId, Revision, RoleId, SubmissionId, TenantId};
 use crate::identity::AuthenticatedPrincipal;
 use crate::messaging::{
     delivery_decision, Message, NotificationPreference, OutboxEntry, OutboxState,
@@ -3014,7 +3012,10 @@ impl<S: Repository> Kernel<S> {
                         // any id, and the named id must be
                         // unused. Consent has exactly one
                         // current record per triple.
-                        match self.store.preference_for(tenant_id, person, *channel, category) {
+                        match self
+                            .store
+                            .preference_for(tenant_id, person, *channel, category)
+                        {
                             Ok(Some(existing)) => {
                                 return self.deny_receipted(
                                     tenant_id,
@@ -3083,8 +3084,7 @@ impl<S: Repository> Kernel<S> {
                         // preference than the one it names —
                         // refuse it as malformed, do not guess
                         // which half to believe.
-                        if p.person != *person || p.channel != *channel || p.category != *category
-                        {
+                        if p.person != *person || p.channel != *channel || p.category != *category {
                             return self.deny_receipted(
                                 tenant_id,
                                 Some(principal),
@@ -3109,9 +3109,7 @@ impl<S: Repository> Kernel<S> {
                         p.updated_at = now;
                         p.revision = p.revision.next();
                         let new_rev = p.revision.0;
-                        if let Err(e) =
-                            self.store.commit_preference(Some(*expected), p)
-                        {
+                        if let Err(e) = self.store.commit_preference(Some(*expected), p) {
                             return self.map_store_error(e, "notification preference");
                         }
                         self.executed(

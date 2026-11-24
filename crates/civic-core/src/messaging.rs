@@ -34,9 +34,7 @@
 //!   §23's "never send external side effects before owning an
 //!   idempotent claim", with the outbox entry as the claim.
 
-use crate::id::{
-    MessageId, NotificationPreferenceId, OutboxEntryId, PersonId, Revision, TenantId,
-};
+use crate::id::{MessageId, NotificationPreferenceId, OutboxEntryId, PersonId, Revision, TenantId};
 use serde::{Deserialize, Serialize};
 
 /// A message from one person to named recipients (autopsy

@@ -24,9 +24,7 @@ use crate::id::{
     Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 use crate::identity::{IdentityBinding, Person};
-use crate::messaging::{
-    Message, NotificationChannel, NotificationPreference, OutboxEntry,
-};
+use crate::messaging::{Message, NotificationChannel, NotificationPreference, OutboxEntry};
 use crate::receipt::Receipt;
 use crate::resources::{
     InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
@@ -535,11 +533,8 @@ pub trait FileAccessGrantStore {
 }
 
 pub trait MessageStore {
-    fn get_message(
-        &self,
-        tenant: &TenantId,
-        id: &MessageId,
-    ) -> Result<Option<Message>, StoreError>;
+    fn get_message(&self, tenant: &TenantId, id: &MessageId)
+        -> Result<Option<Message>, StoreError>;
     fn locate_message(&self, id: &MessageId) -> Result<Option<TenantId>, StoreError>;
     /// Every message in this tenant where the person is the
     /// sender or a recipient. A read for projections and
