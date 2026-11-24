@@ -2,11 +2,14 @@
 name = "civic-tools"
 version = "0.1.0"
 edition = "2021"
-description = "Civic OS Phase 12 tools: the §35 conversion report generator and the benchmark runner. Tools, not product: they read the conversion's records and measure the core; they contain no domain logic."
+description = "Civic OS tools: the §35 conversion report generator, the benchmark runner, and the `civic` CLI (§27 local-pals installer: init / invite / serve). Tools, not product: they read the conversion's records, measure the core, and provision deployments through the one kernel pipeline; they contain no domain logic."
 
 [dependencies]
 civic-core = { path = "../civic-core" }
+civic-host = { path = "../civic-host" }
 civic-store = { path = "../civic-store" }
+hex = { workspace = true }
 organelle-manifest = { workspace = true }
+rand_core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
