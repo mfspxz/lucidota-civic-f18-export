@@ -12,8 +12,10 @@
 use crate::domain::DependencyKind;
 use crate::events::MAX_OCCURRENCES;
 use crate::id::{
-    AssignmentId, DependencyId, EventId, MembershipId, MilestoneId, OccurrenceId, OrganizationId,
-    PersonId, PlaceId, ProjectId, ReservationId, Revision, ScheduleId, TenantId, WorkOrderId,
+    AssignmentId, DependencyId, EventId, InventoryObservationId, MembershipId, MilestoneId,
+    OccurrenceId, OrganizationId, PersonId, PlaceId, ProjectId, ReservationId,
+    ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId, Revision, ScheduleId,
+    TenantId, WorkOrderId,
 };
 use crate::tenant::TenantConfiguration;
 use serde::{Deserialize, Serialize};
@@ -167,6 +169,81 @@ pub enum Command {
         reservation: ReservationId,
         expected_revision: Revision,
     },
+    RegisterResource {
+        tenant: TenantId,
+        resource: ResourceId,
+        name: String,
+        /// What one quantity counts ("tent", "crate", "kg").
+        /// Tenant vocabulary, carried as data (§4).
+        unit: String,
+    },
+    PostNeed {
+        tenant: TenantId,
+        need: ResourceNeedId,
+        resource: ResourceId,
+        /// Target amount needed. Must be positive: a need for
+        /// zero of something is not a need.
+        quantity: u64,
+        /// Who states the need (subject-checked: a self-only
+        /// capability posts only its holder's needs).
+        person: PersonId,
+    },
+    PostOffer {
+        tenant: TenantId,
+        offer: ResourceOfferId,
+        resource: ResourceId,
+        /// Total amount offered. Must be positive.
+        quantity: u64,
+        /// Who offers (subject-checked, as `PostNeed`). The
+        /// commitments this offer later creates bind this
+        /// person.
+        person: PersonId,
+        /// The need this offer answers, when targeted. Must be
+        /// a need for the same resource (kernel-checked).
+        need: Option<ResourceNeedId>,
+    },
+    AcceptOffer {
+        tenant: TenantId,
+        commitment: ResourceCommitmentId,
+        offer: ResourceOfferId,
+        /// The need this commitment answers, when the offer is
+        /// untargeted and the accepter names one. A targeted
+        /// offer's need governs; naming a different one is
+        /// refused (kernel-checked).
+        need: Option<ResourceNeedId>,
+        /// Amount claimed against the offer. Must be positive
+        /// and no more than the offer's unclaimed remainder.
+        quantity: u64,
+        // Deliberately NO expected revision and NO observed
+        // remaining quantity: the claim is evaluated against
+        // committed state inside the kernel transaction, the
+        // same atomic-claim discipline as ReserveOccurrence
+        // (ST-03). A client-side remainder observation carried
+        // on the command would be a count-then-claim race in a
+        // typed costume, and a partial claim is never applied:
+        // the full quantity claims, or the command is denied.
+    },
+    FulfilCommitment {
+        tenant: TenantId,
+        commitment: ResourceCommitmentId,
+        expected_revision: Revision,
+    },
+    CancelCommitment {
+        tenant: TenantId,
+        commitment: ResourceCommitmentId,
+        expected_revision: Revision,
+    },
+    RecordObservation {
+        tenant: TenantId,
+        observation: InventoryObservationId,
+        resource: ResourceId,
+        /// Amount counted on hand. Zero is meaningful here
+        /// ("the shed is empty") and schema-valid, unlike
+        /// needs/offers/claims.
+        quantity: u64,
+        /// Who counted (subject-checked, as `PostNeed`).
+        person: PersonId,
+    },
 }
 
 /// The capability a command requires: `(action, object_type)`.
@@ -204,6 +281,13 @@ pub const KNOWN_ACTIONS: &[(&str, &str)] = &[
     ("schedule.define", "Schedule"),
     ("reservation.create", "Reservation"),
     ("reservation.cancel", "Reservation"),
+    ("resource.register", "Resource"),
+    ("need.post", "ResourceNeed"),
+    ("offer.post", "ResourceOffer"),
+    ("offer.accept", "ResourceOffer"),
+    ("commitment.fulfil", "ResourceCommitment"),
+    ("commitment.cancel", "ResourceCommitment"),
+    ("observation.record", "InventoryObservation"),
 ];
 
 pub fn object_type_for_action(action: &str) -> Option<&'static str> {
@@ -237,7 +321,14 @@ impl Command {
             | Command::CreateEvent { tenant, .. }
             | Command::DefineSchedule { tenant, .. }
             | Command::ReserveOccurrence { tenant, .. }
-            | Command::CancelReservation { tenant, .. } => tenant,
+            | Command::CancelReservation { tenant, .. }
+            | Command::RegisterResource { tenant, .. }
+            | Command::PostNeed { tenant, .. }
+            | Command::PostOffer { tenant, .. }
+            | Command::AcceptOffer { tenant, .. }
+            | Command::FulfilCommitment { tenant, .. }
+            | Command::CancelCommitment { tenant, .. }
+            | Command::RecordObservation { tenant, .. } => tenant,
         }
     }
 
@@ -266,6 +357,13 @@ impl Command {
             Command::DefineSchedule { .. } => ("schedule.define", "Schedule"),
             Command::ReserveOccurrence { .. } => ("reservation.create", "Reservation"),
             Command::CancelReservation { .. } => ("reservation.cancel", "Reservation"),
+            Command::RegisterResource { .. } => ("resource.register", "Resource"),
+            Command::PostNeed { .. } => ("need.post", "ResourceNeed"),
+            Command::PostOffer { .. } => ("offer.post", "ResourceOffer"),
+            Command::AcceptOffer { .. } => ("offer.accept", "ResourceOffer"),
+            Command::FulfilCommitment { .. } => ("commitment.fulfil", "ResourceCommitment"),
+            Command::CancelCommitment { .. } => ("commitment.cancel", "ResourceCommitment"),
+            Command::RecordObservation { .. } => ("observation.record", "InventoryObservation"),
         };
         RequiredCapability {
             action,
@@ -536,6 +634,98 @@ impl Command {
             } => {
                 non_empty("tenant id", tenant.as_str())?;
                 non_empty("reservation id", reservation.as_str())?;
+            }
+            Command::RegisterResource {
+                tenant,
+                resource,
+                name,
+                unit,
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("resource id", resource.as_str())?;
+                non_empty("resource name", name)?;
+                non_empty("resource unit", unit)?;
+            }
+            Command::PostNeed {
+                tenant,
+                need,
+                resource,
+                quantity,
+                person,
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("need id", need.as_str())?;
+                non_empty("resource id", resource.as_str())?;
+                non_empty("person id", person.as_str())?;
+                if *quantity == 0 {
+                    return Err("need quantity must be positive".to_string());
+                }
+            }
+            Command::PostOffer {
+                tenant,
+                offer,
+                resource,
+                quantity,
+                person,
+                need,
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("offer id", offer.as_str())?;
+                non_empty("resource id", resource.as_str())?;
+                non_empty("person id", person.as_str())?;
+                if *quantity == 0 {
+                    return Err("offer quantity must be positive".to_string());
+                }
+                if let Some(n) = need {
+                    non_empty("need id", n.as_str())?;
+                }
+            }
+            Command::AcceptOffer {
+                tenant,
+                commitment,
+                offer,
+                need,
+                quantity,
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("commitment id", commitment.as_str())?;
+                non_empty("offer id", offer.as_str())?;
+                if *quantity == 0 {
+                    return Err("claim quantity must be positive".to_string());
+                }
+                if let Some(n) = need {
+                    non_empty("need id", n.as_str())?;
+                }
+            }
+            Command::FulfilCommitment {
+                tenant,
+                commitment,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("commitment id", commitment.as_str())?;
+            }
+            Command::CancelCommitment {
+                tenant,
+                commitment,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("commitment id", commitment.as_str())?;
+            }
+            Command::RecordObservation {
+                tenant,
+                observation,
+                resource,
+                person,
+                ..
+            } => {
+                non_empty("tenant id", tenant.as_str())?;
+                non_empty("observation id", observation.as_str())?;
+                non_empty("resource id", resource.as_str())?;
+                non_empty("person id", person.as_str())?;
+                // quantity is deliberately unchecked: zero is a
+                // meaningful count ("the shed is empty").
             }
         }
         Ok(())

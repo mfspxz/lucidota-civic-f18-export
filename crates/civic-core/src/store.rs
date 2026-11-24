@@ -16,12 +16,16 @@ use crate::capability::{CapabilityGrant, Membership, Role};
 use crate::domain::{Assignment, Dependency, Milestone, Organization, Project, WorkOrder};
 use crate::events::{Event, Place, Reservation, Schedule, ScheduleOccurrence};
 use crate::id::{
-    AssignmentId, DependencyId, EventId, MembershipId, MilestoneId, OccurrenceId, OrganizationId,
-    PersonId, PlaceId, ProjectId, ReservationId, Revision, RoleId, ScheduleId, TenantId,
-    WorkOrderId,
+    AssignmentId, DependencyId, EventId, InventoryObservationId, MembershipId, MilestoneId,
+    OccurrenceId, OrganizationId, PersonId, PlaceId, ProjectId, ReservationId,
+    ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId, Revision, RoleId,
+    ScheduleId, TenantId, WorkOrderId,
 };
 use crate::identity::{IdentityBinding, Person};
 use crate::receipt::Receipt;
+use crate::resources::{
+    InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
+};
 use crate::tenant::Tenant;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,6 +307,129 @@ pub trait ReservationStore {
     ) -> Result<(), StoreError>;
 }
 
+pub trait ResourceStore {
+    fn get_resource(
+        &self,
+        tenant: &TenantId,
+        id: &ResourceId,
+    ) -> Result<Option<Resource>, StoreError>;
+    fn locate_resource(&self, id: &ResourceId) -> Result<Option<TenantId>, StoreError>;
+    fn commit_resource(
+        &mut self,
+        expected: Option<Revision>,
+        resource: Resource,
+    ) -> Result<(), StoreError>;
+}
+
+pub trait ResourceNeedStore {
+    fn get_need(
+        &self,
+        tenant: &TenantId,
+        id: &ResourceNeedId,
+    ) -> Result<Option<ResourceNeed>, StoreError>;
+    fn locate_need(&self, id: &ResourceNeedId) -> Result<Option<TenantId>, StoreError>;
+    /// Every need posted for one resource in this tenant. A
+    /// read for projections and tests.
+    fn needs_for_resource(
+        &self,
+        tenant: &TenantId,
+        resource: &ResourceId,
+    ) -> Result<Vec<ResourceNeed>, StoreError>;
+    fn commit_need(
+        &mut self,
+        expected: Option<Revision>,
+        need: ResourceNeed,
+    ) -> Result<(), StoreError>;
+}
+
+pub trait ResourceOfferStore {
+    fn get_offer(
+        &self,
+        tenant: &TenantId,
+        id: &ResourceOfferId,
+    ) -> Result<Option<ResourceOffer>, StoreError>;
+    fn locate_offer(&self, id: &ResourceOfferId) -> Result<Option<TenantId>, StoreError>;
+    /// Every offer posted for one resource in this tenant. A
+    /// read for projections and tests — note what it is NOT:
+    /// there is no method anywhere in this surface that reports
+    /// an offer's unclaimed quantity as an invitation to act,
+    /// and no commit path for `claimed` outside the kernel's
+    /// accept/cancel transactions (the atomic-claim discipline,
+    /// ST-03 carried into quantities).
+    fn offers_for_resource(
+        &self,
+        tenant: &TenantId,
+        resource: &ResourceId,
+    ) -> Result<Vec<ResourceOffer>, StoreError>;
+    fn commit_offer(
+        &mut self,
+        expected: Option<Revision>,
+        offer: ResourceOffer,
+    ) -> Result<(), StoreError>;
+}
+
+pub trait ResourceCommitmentStore {
+    fn get_commitment(
+        &self,
+        tenant: &TenantId,
+        id: &ResourceCommitmentId,
+    ) -> Result<Option<ResourceCommitment>, StoreError>;
+    fn locate_commitment(
+        &self,
+        id: &ResourceCommitmentId,
+    ) -> Result<Option<TenantId>, StoreError>;
+    /// Every commitment ever created against one offer in this
+    /// tenant, cancelled ones included: the record of who
+    /// claimed what is part of the offer's history.
+    fn commitments_for_offer(
+        &self,
+        tenant: &TenantId,
+        offer: &ResourceOfferId,
+    ) -> Result<Vec<ResourceCommitment>, StoreError>;
+    /// Every commitment answering one need in this tenant.
+    /// Need coverage is derived from this set at read time
+    /// (`resources::committed_quantity`) — never stored
+    /// (autopsy row 34).
+    fn commitments_for_need(
+        &self,
+        tenant: &TenantId,
+        need: &ResourceNeedId,
+    ) -> Result<Vec<ResourceCommitment>, StoreError>;
+    fn commit_commitment(
+        &mut self,
+        expected: Option<Revision>,
+        commitment: ResourceCommitment,
+    ) -> Result<(), StoreError>;
+}
+
+pub trait InventoryObservationStore {
+    fn get_observation(
+        &self,
+        tenant: &TenantId,
+        id: &InventoryObservationId,
+    ) -> Result<Option<InventoryObservation>, StoreError>;
+    fn locate_observation(
+        &self,
+        id: &InventoryObservationId,
+    ) -> Result<Option<TenantId>, StoreError>;
+    /// Every observation recorded for one resource in this
+    /// tenant, in no promised order (each carries its own
+    /// `observed_at`; a projection that wants the latest count
+    /// sorts by it). The history of counts is the inventory's
+    /// memory; observations are never edited, so this list only
+    /// grows.
+    fn observations_for_resource(
+        &self,
+        tenant: &TenantId,
+        resource: &ResourceId,
+    ) -> Result<Vec<InventoryObservation>, StoreError>;
+    fn commit_observation(
+        &mut self,
+        expected: Option<Revision>,
+        observation: InventoryObservation,
+    ) -> Result<(), StoreError>;
+}
+
 pub trait ReceiptStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError>;
     fn append_receipt(&mut self, receipt: Receipt) -> Result<(), StoreError>;
@@ -329,6 +456,11 @@ pub trait Repository:
     + ScheduleStore
     + OccurrenceStore
     + ReservationStore
+    + ResourceStore
+    + ResourceNeedStore
+    + ResourceOfferStore
+    + ResourceCommitmentStore
+    + InventoryObservationStore
     + ReceiptStore
 {
 }
