@@ -486,6 +486,14 @@ pub fn replicable_command(cmd: &Command) -> bool {
             | Command::QueueForSync { .. }
             | Command::WithdrawFromSync { .. }
             | Command::ResolveConflict { .. }
+            // Relationship declarations (follow-up 6) are
+            // node-local trust acts between co-hosted tenants:
+            // a declaration's meaning depends on the *other*
+            // tenant's records on this node, so exporting one
+            // side alone would ship a half-fact a peer could
+            // mistake for a relationship.
+            | Command::DeclareRelationship { .. }
+            | Command::RevokeRelationship { .. }
     )
 }
 
@@ -560,7 +568,9 @@ pub fn command_entity(cmd: &Command) -> Option<(SyncEntityKind, String)> {
         Command::WithdrawDocument { document, .. } => (K::ContentDocument, document.to_string()),
         Command::QueueForSync { .. }
         | Command::WithdrawFromSync { .. }
-        | Command::ResolveConflict { .. } => return None,
+        | Command::ResolveConflict { .. }
+        | Command::DeclareRelationship { .. }
+        | Command::RevokeRelationship { .. } => return None,
     };
     Some(pair)
 }
@@ -627,6 +637,9 @@ pub fn command_expected_revision(cmd: &Command) -> Option<Revision> {
             expected_revision, ..
         }
         | Command::ResolveConflict {
+            expected_revision, ..
+        }
+        | Command::RevokeRelationship {
             expected_revision, ..
         } => Some(*expected_revision),
         Command::DefineForm {

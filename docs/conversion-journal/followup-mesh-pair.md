@@ -264,3 +264,24 @@ and refusal discipline).
 time_started / time_completed: 2026-11-24, this lane's
 session (see ledger receipt timestamps).
 commit_sha: `459d3ec` (code), this journal's commit.
+
+## Post-commit note (same day, after the docs commit)
+
+Commit `b1ca199` (this journal's commit) also carries the
+follow-up 6 lane's code: `crates/civic-core/src/
+command.rs`, `id.rs`, `relationships.rs`, `store.rs` and
+`crates/civic-store/tests/relationships.rs`. That lane
+had staged its work in the shared index between this
+lane's `git status` check and its `git add`; the staged
+set rode into the commit unexamined (the `--stat` output
+and the commit were one command — the lane's error, not
+the tool's). The content is byte-identical to what
+follow-up 6 staged, its tests pass in this lane's
+workspace run (relationships 6/6), and nothing was
+rewritten or lost — but the attribution is wrong: those
+files are follow-up 6's work under a follow-up 9 message.
+Recorded here and in receipt `f9-004` rather than
+rewritten: the ledger is append-only and so, in this
+repo's discipline, is the history that carries it.
+Follow-up 6's own journal should cite `b1ca199` as the
+commit its code landed in.
