@@ -40,6 +40,23 @@
 //! wire projection the CLI's own tests use. That is
 //! client-side convenience only; the system under test is
 //! the `civic` binary across a socket.
+//!
+//! Follow-up 20 adds one mode, selected by `--walk-limit
+//! <n>`: the mix's receipts slots walk the export in
+//! follow-up 18's paginated form (`?after=<seq>&limit=<n>`,
+//! following `next_after` until the walk holds the latest
+//! page's `head.count` receipts) instead of taking the
+//! whole chain in one bare response. Every page is a
+//! recorded `receipts_page` request; every walk is
+//! summarised on a `LOAD_WALK` line with its page count,
+//! its reassembled size, its end-to-end latency, and
+//! whether it reassembled exactly the stream its final
+//! page's head named (count, strictly increasing seqs,
+//! last seq = `head.seq` — the harness's structural
+//! check; hash-level verification of a reassembled walk
+//! is follow-up 18's test suites' proof, not a load
+//! client's). Without the flag the harness is follow-up
+//! 8's, unchanged.
 
 use civic_core::{
     Command, MembershipId, OrganizationId, PersonId, ProjectId, Revision, TenantId, WorkOrderId,
@@ -64,6 +81,7 @@ enum Op {
     CreateProject,
     CreateWorkOrder,
     Receipts,
+    ReceiptsPage,
     Health,
     BadCredential,
 }
@@ -74,6 +92,7 @@ impl Op {
             Op::CreateProject => "create_project",
             Op::CreateWorkOrder => "create_work_order",
             Op::Receipts => "receipts_export",
+            Op::ReceiptsPage => "receipts_page",
             Op::Health => "health",
             Op::BadCredential => "bad_credential",
         }
@@ -136,6 +155,22 @@ struct Record {
     response_bytes: usize,
 }
 
+/// One paginated walk of the receipt stream, as a unit:
+/// how many page requests it took, how many receipts it
+/// reassembled, how long it took end to end, and whether
+/// it closed exactly on the head its final page carried.
+/// A walk that ended on a failed or unparseable page is
+/// `errored`; one that ended short of the head without an
+/// error is neither complete nor errored — incomplete.
+#[derive(Clone, Copy)]
+struct WalkRecord {
+    pages: usize,
+    receipts: usize,
+    latency_us: u64,
+    complete: bool,
+    errored: bool,
+}
+
 struct Client {
     addr: SocketAddr,
     token: String,
@@ -143,6 +178,10 @@ struct Client {
     /// Distinct per client; namespaces every id this client
     /// creates, so clients never contend on an entity.
     id_salt: String,
+    /// Follow-up 20: when set, the mix's receipts slots
+    /// walk the export in pages of this size instead of
+    /// taking the bare whole-chain response.
+    walk_limit: Option<usize>,
 }
 
 fn http_request(
@@ -152,9 +191,24 @@ fn http_request(
     token: Option<&str>,
     body: &[u8],
 ) -> (Outcome, usize) {
+    let (outcome, raw) = http_request_body(addr, method, path, token, body);
+    (outcome, raw.len())
+}
+
+/// The request, keeping the raw response (headers + body)
+/// for callers that read the body — the paginated walk
+/// parses each page. `http_request` is this, projected to
+/// the byte count follow-up 8's records carry.
+fn http_request_body(
+    addr: &SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &[u8],
+) -> (Outcome, Vec<u8>) {
     let mut stream = match TcpStream::connect_timeout(addr, CONNECT_TIMEOUT) {
         Ok(s) => s,
-        Err(_) => return (Outcome::ConnectError, 0),
+        Err(_) => return (Outcome::ConnectError, Vec::new()),
     };
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
@@ -171,7 +225,7 @@ fn http_request(
         .write_all(req.as_bytes())
         .and_then(|_| stream.write_all(body));
     if let Err(e) = write {
-        return (classify_io(&e), 0);
+        return (classify_io(&e), Vec::new());
     }
     let mut raw = Vec::new();
     let mut buf = [0u8; 16384];
@@ -179,20 +233,20 @@ fn http_request(
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => raw.extend_from_slice(&buf[..n]),
-            Err(e) => return (classify_io(&e), raw.len()),
+            Err(e) => return (classify_io(&e), raw),
         }
     }
     let status = parse_status(&raw);
     match status {
         Some(200) => {
             if raw.windows(10).any(|w| w == b"\"Executed\"") {
-                (Outcome::Executed, raw.len())
+                (Outcome::Executed, raw)
             } else {
-                (Outcome::ReadOk, raw.len())
+                (Outcome::ReadOk, raw)
             }
         }
-        Some(s) => (Outcome::Denied(s), raw.len()),
-        None => (Outcome::Malformed, raw.len()),
+        Some(s) => (Outcome::Denied(s), raw),
+        None => (Outcome::Malformed, raw),
     }
 }
 
@@ -226,12 +280,144 @@ fn post_command(
     )
 }
 
+/// One page body, read as JSON values (the harness's
+/// dumb-client discipline — no typed receipts on the load
+/// side): the receipts' seqs in order, the `next_after`
+/// cursor, and the stream head the page carried
+/// (`count`, and `seq` — `None` iff the stream is empty).
+struct PageShape {
+    seqs: Vec<u64>,
+    next_after: Option<u64>,
+    head_count: u64,
+    head_seq: Option<u64>,
+}
+
+fn parse_page(raw: &[u8]) -> Option<PageShape> {
+    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let v: serde_json::Value = serde_json::from_slice(&raw[head_end..]).ok()?;
+    let receipts = v.get("receipts")?.as_array()?;
+    let mut seqs = Vec::with_capacity(receipts.len());
+    for r in receipts {
+        seqs.push(r.get("seq")?.as_u64()?);
+    }
+    let next_after = v.get("next_after").and_then(|n| n.as_u64());
+    let head = v.get("head")?;
+    let head_count = head.get("count")?.as_u64()?;
+    let head_seq = head.get("seq").and_then(|s| s.as_u64());
+    Some(PageShape {
+        seqs,
+        next_after,
+        head_count,
+        head_seq,
+    })
+}
+
+/// One paginated walk of the tenant's receipt stream
+/// (follow-up 20): page `GET /t/{tenant}/receipts` with
+/// `?limit=N`, then follow `next_after` with
+/// `?after=<seq>&limit=N`, until the walk holds the latest
+/// page's `head.count` receipts — the completeness shape
+/// follow-up 18's suites prove, walked here as a workload.
+/// Every page is recorded as a `receipts_page` request;
+/// the walk itself comes back as a `WalkRecord`.
+///
+/// The check is structural, in fu8's dumb-client spirit:
+/// the walk is complete iff it reassembles exactly
+/// `head.count` receipts, their seqs strictly increase,
+/// and the last seq is the final page's `head.seq`.
+/// Hash-level verification of the reassembled chain is
+/// follow-up 18's test suites' job, not a load client's.
+fn receipts_walk(client: &Client, limit: usize) -> (Vec<Record>, WalkRecord) {
+    let walk_start = Instant::now();
+    let mut records = Vec::new();
+    let mut after: Option<u64> = None;
+    let mut held: usize = 0;
+    let mut last_seq: Option<u64> = None;
+    let mut monotonic = true;
+    let mut head_count: Option<u64> = None;
+    let mut head_seq: Option<u64> = None;
+    let mut errored = false;
+    loop {
+        let path = match after {
+            None => format!("/t/{}/receipts?limit={limit}", client.tenant),
+            Some(a) => format!("/t/{}/receipts?after={a}&limit={limit}", client.tenant),
+        };
+        let start = Instant::now();
+        let (outcome, raw) =
+            http_request_body(&client.addr, "GET", &path, Some(&client.token), &[]);
+        records.push(Record {
+            op: Op::ReceiptsPage,
+            outcome,
+            latency_us: start.elapsed().as_micros() as u64,
+            response_bytes: raw.len(),
+        });
+        if outcome != Outcome::ReadOk {
+            errored = true;
+            break;
+        }
+        let Some(page) = parse_page(&raw) else {
+            errored = true;
+            break;
+        };
+        for s in &page.seqs {
+            if matches!(last_seq, Some(prev) if *s <= prev) {
+                monotonic = false;
+            }
+            last_seq = Some(*s);
+        }
+        held += page.seqs.len();
+        head_count = Some(page.head_count);
+        head_seq = page.head_seq;
+        if held as u64 >= page.head_count {
+            // The walk holds the stream as of this page's
+            // snapshot.
+            break;
+        }
+        if page.seqs.is_empty() {
+            // A cursor at the head with receipts still
+            // missing: the walk ends incomplete, not in
+            // error — the head it carries says so.
+            break;
+        }
+        match page.next_after {
+            Some(n) => after = Some(n),
+            None => {
+                errored = true;
+                break;
+            }
+        }
+        if records.len() >= 4096 {
+            // Runaway guard; unreachable at any chain
+            // length this harness has ever grown.
+            errored = true;
+            break;
+        }
+    }
+    let pages = records.len();
+    let complete = !errored && monotonic && head_count == Some(held as u64) && head_seq == last_seq;
+    (
+        records,
+        WalkRecord {
+            pages,
+            receipts: held,
+            latency_us: walk_start.elapsed().as_micros() as u64,
+            complete,
+            errored,
+        },
+    )
+}
+
 /// One load client: loops the mix until the shared deadline
 /// passes. Each client mutates only its own projects, so
 /// clients never contend on an entity — the contention
 /// being measured is the host's, not the domain's.
-fn run_client(client: Client, deadline: Instant, stop: Arc<AtomicBool>) -> Vec<Record> {
+fn run_client(
+    client: Client,
+    deadline: Instant,
+    stop: Arc<AtomicBool>,
+) -> (Vec<Record>, Vec<WalkRecord>) {
     let mut records = Vec::new();
+    let mut walks = Vec::new();
     let mut seq: u64 = 0;
     let mut slot: u64 = 0;
     let mut last_project: Option<String> = None;
@@ -239,6 +425,14 @@ fn run_client(client: Client, deadline: Instant, stop: Arc<AtomicBool>) -> Vec<R
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
         let op = Op::from_slot(slot);
         slot += 1;
+        if op == Op::Receipts {
+            if let Some(limit) = client.walk_limit {
+                let (mut pages, walk) = receipts_walk(&client, limit);
+                records.append(&mut pages);
+                walks.push(walk);
+                continue;
+            }
+        }
         let start = Instant::now();
         let (outcome, bytes) = match op {
             Op::CreateProject => {
@@ -292,6 +486,12 @@ fn run_client(client: Client, deadline: Instant, stop: Arc<AtomicBool>) -> Vec<R
                 Some(&client.token),
                 &[],
             ),
+            // `from_slot` never yields ReceiptsPage — page
+            // requests are produced and recorded only
+            // inside `receipts_walk`.
+            Op::ReceiptsPage => {
+                unreachable!("pages are recorded by receipts_walk")
+            }
             Op::Health => http_request(&client.addr, "GET", "/health", None, &[]),
             Op::BadCredential => {
                 let cmd = Command::CreateProject {
@@ -317,7 +517,7 @@ fn run_client(client: Client, deadline: Instant, stop: Arc<AtomicBool>) -> Vec<R
             response_bytes: bytes,
         });
     }
-    records
+    (records, walks)
 }
 
 fn percentile(sorted_us: &[u64], p: f64) -> u64 {
@@ -333,6 +533,7 @@ struct LevelResult {
     run: usize,
     wall_s: f64,
     records: Vec<Record>,
+    walks: Vec<WalkRecord>,
     chain_receipts: Option<usize>,
     log_bytes: Option<u64>,
     setup_notes: Vec<String>,
@@ -391,6 +592,7 @@ fn summarise(r: &LevelResult) -> String {
         Op::CreateProject,
         Op::CreateWorkOrder,
         Op::Receipts,
+        Op::ReceiptsPage,
         Op::Health,
         Op::BadCredential,
     ] {
@@ -431,6 +633,39 @@ fn summarise(r: &LevelResult) -> String {
                 count
             ));
         }
+    }
+    // The walks as units (follow-up 20): a walk is several
+    // page requests, and its price is the sum a reader
+    // actually pays for the whole stream in bounded
+    // responses — the number the bare export's per-request
+    // line cannot state.
+    if !r.walks.is_empty() {
+        let n = r.walks.len();
+        let complete = r.walks.iter().filter(|w| w.complete).count();
+        let errored = r.walks.iter().filter(|w| w.errored).count();
+        let incomplete = n - complete - errored;
+        let pages_mean = r.walks.iter().map(|w| w.pages).sum::<usize>() as f64 / n as f64;
+        let pages_max = r.walks.iter().map(|w| w.pages).max().unwrap_or(0);
+        let receipts_mean = r.walks.iter().map(|w| w.receipts).sum::<usize>() as f64 / n as f64;
+        let mut wl: Vec<u64> = r.walks.iter().map(|w| w.latency_us).collect();
+        wl.sort_unstable();
+        out.push_str(&format!(
+            "\nLOAD_WALK level={} run={} walks={} complete={} incomplete={} errored={} \
+             pages_mean={:.2} pages_max={} receipts_mean={:.1} \
+             walk_latency_ms p50={:.2} p95={:.2} max={:.2}",
+            r.level,
+            r.run,
+            n,
+            complete,
+            incomplete,
+            errored,
+            pages_mean,
+            pages_max,
+            receipts_mean,
+            percentile(&wl, 0.50) as f64 / 1e3,
+            percentile(&wl, 0.95) as f64 / 1e3,
+            percentile(&wl, 1.00) as f64 / 1e3,
+        ));
     }
     for note in &r.setup_notes {
         out.push_str(&format!(
@@ -653,6 +888,7 @@ fn run_level(
     run: usize,
     seconds: u64,
     port: u16,
+    walk_limit: Option<usize>,
 ) -> Result<LevelResult, String> {
     let dir = workdir.join(format!("deploy-l{level}-r{run}"));
     let (server, addr, tokens, mut notes) = provision_level(civic_bin, &dir, port, level)?;
@@ -667,6 +903,7 @@ fn run_level(
             token: tok,
             tenant: tenant.clone(),
             id_salt: format!("c{i}"),
+            walk_limit,
         };
         let stop = Arc::clone(&stop);
         handles.push(std::thread::spawn(move || {
@@ -674,9 +911,13 @@ fn run_level(
         }));
     }
     let mut records = Vec::new();
+    let mut walks = Vec::new();
     for h in handles {
         match h.join() {
-            Ok(mut rs) => records.append(&mut rs),
+            Ok((mut rs, mut ws)) => {
+                records.append(&mut rs);
+                walks.append(&mut ws);
+            }
             Err(_) => notes.push("a client thread panicked".to_string()),
         }
     }
@@ -701,6 +942,7 @@ fn run_level(
         run,
         wall_s,
         records,
+        walks,
         chain_receipts,
         log_bytes,
         setup_notes: notes,
@@ -753,6 +995,7 @@ fn main() {
     let port_base: u16 = flag(&args, "--port-base")
         .and_then(|s| s.parse().ok())
         .unwrap_or(8891);
+    let walk_limit: Option<usize> = flag(&args, "--walk-limit").and_then(|s| s.parse().ok());
 
     println!("civic-load — hosted concurrent-load measurement");
     println!(
@@ -760,6 +1003,16 @@ fn main() {
          raw HTTP/1.1 one connection per request, mix = 50% CreateProject / 20% CreateWorkOrder \
          / 15% GET receipts / 10% GET health / 5% bad-credential POST"
     );
+    match walk_limit {
+        Some(limit) => println!(
+            "export_mode=paginated_walk limit={limit} (follow-up 20: the mix's receipts slots \
+             walk GET /t/{{tenant}}/receipts?after=<seq>&limit={limit} to the head the pages \
+             carry; pages are recorded as receipts_page requests, walks as LOAD_WALK lines)"
+        ),
+        None => println!(
+            "export_mode=bare (the receipts slots take the whole-chain response, follow-up 8's form)"
+        ),
+    }
     println!(
         "machine: os={} arch={} available_parallelism={} civic_bin={}",
         std::env::consts::OS,
@@ -777,7 +1030,7 @@ fn main() {
     for (li, &level) in levels.iter().enumerate() {
         for run in 1..=runs {
             let port = port_base + (li as u16) * 20 + (run as u16);
-            match run_level(&civic_bin, &workdir, level, run, seconds, port) {
+            match run_level(&civic_bin, &workdir, level, run, seconds, port, walk_limit) {
                 Ok(result) => println!("{}", summarise(&result)),
                 Err(e) => {
                     failures += 1;
