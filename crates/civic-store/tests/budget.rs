@@ -43,11 +43,11 @@ fn setup<S: civic_core::Repository>(kernel: &mut Kernel<S>) {
     let spec = neutral();
     let t = spec.tenant_id;
     let tid = TenantId::new(t);
-    let run = |kernel: &mut Kernel<S>, who: &str, cmd: Command, what: &str| {
-        match kernel.execute(&request(t, Some(principal(who, Some(t))), cmd), NOW) {
-            ExecutionOutcome::Executed(_) => {}
-            other => panic!("{what}: expected Executed, got {other:?}"),
-        }
+    let run = |kernel: &mut Kernel<S>, who: &str, cmd: Command, what: &str| match kernel
+        .execute(&request(t, Some(principal(who, Some(t))), cmd), NOW)
+    {
+        ExecutionOutcome::Executed(_) => {}
+        other => panic!("{what}: expected Executed, got {other:?}"),
     };
     match kernel.execute(
         &request(
@@ -181,10 +181,12 @@ fn missing_usage_ledger_never_authorizes_ai() {
 #[test]
 fn budget_cap_claims_exactly_at_limit_and_window_rolls_over() {
     let spec = neutral();
-    let mut kernel = Kernel::bind(MemoryStore::new(), vec![operator_grant(&spec)])
-        .expect("memory store binds");
+    let mut kernel =
+        Kernel::bind(MemoryStore::new(), vec![operator_grant(&spec)]).expect("memory store binds");
     setup(&mut kernel);
-    kernel.provision_budget(budget(2, 86_400, 1)).expect("provision");
+    kernel
+        .provision_budget(budget(2, 86_400, 1))
+        .expect("provision");
 
     assert!(create_project(&mut kernel, HELPER, "p-1", NOW).is_executed());
     assert!(create_project(&mut kernel, HELPER, "p-2", NOW).is_executed());
@@ -226,10 +228,12 @@ fn budget_cap_claims_exactly_at_limit_and_window_rolls_over() {
 #[test]
 fn unbudgeted_principal_is_never_capped() {
     let spec = neutral();
-    let mut kernel = Kernel::bind(MemoryStore::new(), vec![operator_grant(&spec)])
-        .expect("memory store binds");
+    let mut kernel =
+        Kernel::bind(MemoryStore::new(), vec![operator_grant(&spec)]).expect("memory store binds");
     setup(&mut kernel);
-    kernel.provision_budget(budget(1, 86_400, 1)).expect("provision");
+    kernel
+        .provision_budget(budget(1, 86_400, 1))
+        .expect("provision");
     for i in 0..5 {
         let out = create_project(&mut kernel, FOUNDER, &format!("f-{i}"), NOW);
         assert!(out.is_executed(), "founder command {i}: {out:?}");
@@ -243,12 +247,14 @@ fn unbudgeted_principal_is_never_capped() {
 #[test]
 fn budget_provisioning_refuses_non_caps_and_stale_revisions() {
     let spec = neutral();
-    let mut kernel = Kernel::bind(MemoryStore::new(), vec![operator_grant(&spec)])
-        .expect("memory store binds");
+    let mut kernel =
+        Kernel::bind(MemoryStore::new(), vec![operator_grant(&spec)]).expect("memory store binds");
     setup(&mut kernel);
     assert!(kernel.provision_budget(budget(0, 86_400, 1)).is_err());
     assert!(kernel.provision_budget(budget(5, 0, 1)).is_err());
-    kernel.provision_budget(budget(1, 86_400, 1)).expect("provision");
+    kernel
+        .provision_budget(budget(1, 86_400, 1))
+        .expect("provision");
     // Stale re-provision (still claiming revision 1).
     assert!(kernel.provision_budget(budget(9, 86_400, 1)).is_err());
     // Correct re-provision raises the cap, and the cap follows.
@@ -280,7 +286,9 @@ fn budget_survives_append_log_replay() {
         let mut kernel =
             Kernel::bind(store, vec![operator_grant(&spec)]).expect("append-log store binds");
         setup(&mut kernel);
-        kernel.provision_budget(budget(1, 86_400, 1)).expect("provision");
+        kernel
+            .provision_budget(budget(1, 86_400, 1))
+            .expect("provision");
         assert!(create_project(&mut kernel, HELPER, "p-1", NOW).is_executed());
     }
     let store = AppendLogStore::open(path.clone()).expect("log replays");

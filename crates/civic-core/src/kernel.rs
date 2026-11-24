@@ -1033,18 +1033,16 @@ impl<S: Repository> Kernel<S> {
         // may proceed.
         match self.store.get_budget(&tenant_id, &principal.person_id) {
             Err(e) => {
-                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
-                    "{e:?}"
-                )))
+                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
             }
             Ok(None) => {}
             Ok(Some(budget)) => {
                 let usage = match self.store.get_usage(&tenant_id, &principal.person_id) {
                     Ok(u) => u,
                     Err(e) => {
-                        return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(
-                            format!("{e:?}"),
-                        ))
+                        return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                            "{e:?}"
+                        )))
                     }
                 };
                 let (window_start, used, expected) = match &usage {

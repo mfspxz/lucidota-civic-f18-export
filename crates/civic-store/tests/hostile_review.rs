@@ -218,7 +218,11 @@ fn tenant_selector_forgery_variants_all_fail() {
         out,
         ExecutionOutcome::Denied(DenyReason::MissingTenant)
     ));
-    assert_eq!(kernel.store().digest(), before, "missing-tenant store moved");
+    assert_eq!(
+        kernel.store().digest(),
+        before,
+        "missing-tenant store moved"
+    );
 
     // (iv) ID substitution: A's admin names B's membership.
     let out = kernel.execute(
@@ -270,8 +274,8 @@ fn tenant_selector_forgery_variants_all_fail() {
 #[test]
 fn receipt_chain_attacks_fail_verification_except_tail_truncation() {
     let spec = neutral();
-    let mut kernel = Kernel::bind(MemoryStore::new(), vec![operator_grant(&spec)])
-        .expect("kernel binds");
+    let mut kernel =
+        Kernel::bind(MemoryStore::new(), vec![operator_grant(&spec)]).expect("kernel binds");
     run_slice(&spec, &mut kernel);
     let chain = kernel.receipts().expect("receipts");
     assert!(chain.len() >= 12, "slice chain too short to attack");
@@ -521,8 +525,8 @@ fn mesh_op_replayed_across_tenants_is_rejected() {
 #[test]
 fn grant_escalation_via_composed_commands_fails() {
     let spec = neutral();
-    let mut kernel = Kernel::bind(MemoryStore::new(), vec![operator_grant(&spec)])
-        .expect("kernel binds");
+    let mut kernel =
+        Kernel::bind(MemoryStore::new(), vec![operator_grant(&spec)]).expect("kernel binds");
     run_slice(&spec, &mut kernel);
     let t = spec.tenant_id;
     let tid = TenantId::new(t);

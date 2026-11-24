@@ -19,9 +19,9 @@
 use civic_core::capability::{Capability, CapabilityGrant, ObjectScope, SubjectScope};
 use civic_core::mesh::{NodeId, NodeIdentity, PeerDeclaration};
 use civic_core::{
-    AssignmentId, AuthenticatedPrincipal, Command, IdentityAssurance, Kernel,
-    MembershipId, OrganizationId, PersonId, ProjectId, Repository, Request, Revision,
-    RoleDefinition, TenantConfiguration, TenantId, WorkOrderId,
+    AssignmentId, AuthenticatedPrincipal, Command, IdentityAssurance, Kernel, MembershipId,
+    OrganizationId, PersonId, ProjectId, Repository, Request, Revision, RoleDefinition,
+    TenantConfiguration, TenantId, WorkOrderId,
 };
 use civic_store::{AppendLogStore, MemoryStore};
 use organelle_manifest::MutationClass;
@@ -351,7 +351,10 @@ fn main() {
     let start = Instant::now();
     let mut applied = 0u32;
     for op in &ops {
-        if matches!(y.import_op(op, NOW), civic_core::mesh::ImportOutcome::Applied(_)) {
+        if matches!(
+            y.import_op(op, NOW),
+            civic_core::mesh::ImportOutcome::Applied(_)
+        ) {
             applied += 1;
         }
     }

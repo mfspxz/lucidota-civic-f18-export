@@ -65,10 +65,7 @@ fn git(repo: &Path, args: &[&str]) -> Option<String> {
 fn main() {
     let repo = PathBuf::from(arg("--repo", "."));
     let ledger_path = repo.join(arg("--ledger", "conversion-ledger.jsonl"));
-    let facts_path = repo.join(arg(
-        "--facts",
-        "docs/conversion-journal/BLOG_FACTS.jsonl",
-    ));
+    let facts_path = repo.join(arg("--facts", "docs/conversion-journal/BLOG_FACTS.jsonl"));
     let journal_dir = repo.join(arg("--journal-dir", "docs/conversion-journal"));
 
     // ---- ledger -------------------------------------------------
@@ -100,7 +97,13 @@ fn main() {
     let mut total_src_loc = 0u64;
     let mut total_test_loc = 0u64;
     let mut total_tests = 0u64;
-    for krate in ["civic-core", "civic-store", "civic-host", "civic-project", "civic-tools"] {
+    for krate in [
+        "civic-core",
+        "civic-store",
+        "civic-host",
+        "civic-project",
+        "civic-tools",
+    ] {
         let base = repo.join("crates").join(krate);
         let mut files = Vec::new();
         walk_rs(&base, &mut files);
@@ -126,8 +129,8 @@ fn main() {
     }
 
     // ---- security transformation states -------------------------
-    let st_text = std::fs::read_to_string(journal_dir.join("SECURITY_TRANSFORMATION.md"))
-        .unwrap_or_default();
+    let st_text =
+        std::fs::read_to_string(journal_dir.join("SECURITY_TRANSFORMATION.md")).unwrap_or_default();
     let mut st_states: BTreeMap<String, String> = BTreeMap::new();
     for section in st_text.split("\n## ST-").skip(1) {
         let id = format!("ST-{}", &section[..2]);
@@ -150,7 +153,12 @@ fn main() {
                 let found = text
                     .lines()
                     .find(|l| l.contains("new src lines") || l.contains("new lines"))
-                    .map(|l| l.trim().trim_matches(|c| c == '*' || c == '-').trim().to_string());
+                    .map(|l| {
+                        l.trim()
+                            .trim_matches(|c| c == '*' || c == '-')
+                            .trim()
+                            .to_string()
+                    });
                 phase_loc.insert(name, found.unwrap_or_else(|| "not recorded".to_string()));
             }
         }
@@ -208,8 +216,7 @@ fn main() {
             .unwrap_or_default();
         match state.as_str() {
             "PROVEN" => {
-                let unresolved: Vec<&String> =
-                    evidence.iter().filter(|a| !resolve(a)).collect();
+                let unresolved: Vec<&String> = evidence.iter().filter(|a| !resolve(a)).collect();
                 if unresolved.is_empty() && !evidence.is_empty() {
                     facts.proven_resolved.push(claim);
                 } else {
@@ -301,7 +308,9 @@ fn main() {
         md.push_str(&format!("- {c}\n"));
     }
     if !facts.proven_unresolved.is_empty() {
-        md.push_str("\n## Blog facts — PROVEN claimed but evidence UNRESOLVED (not publishable)\n\n");
+        md.push_str(
+            "\n## Blog facts — PROVEN claimed but evidence UNRESOLVED (not publishable)\n\n",
+        );
         for c in &facts.proven_unresolved {
             md.push_str(&format!("- {c}\n"));
         }

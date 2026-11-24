@@ -40,10 +40,9 @@ use civic_core::store::{
     IdentityBindingStore, InventoryObservationStore, MembershipStore, MessageStore, MilestoneStore,
     NotificationPreferenceStore, OccurrenceStore, OpLogStore, OrganizationStore, OutboxStore,
     PeerStore, PersonStore, PlaceStore, ProjectStore, ReceiptStore, Repository, ReservationStore,
-    UsageStore,
     ResourceCommitmentStore, ResourceNeedStore, ResourceOfferStore, ResourceStore, RoleStore,
     ScheduleStore, StoreCapabilities, StoreError, SubmissionStore, SyncStore, TenantStore,
-    WorkOrderStore,
+    UsageStore, WorkOrderStore,
 };
 use civic_core::sync::{SyncEntityKind, SyncRecord};
 use civic_core::tenant::Tenant;
