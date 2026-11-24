@@ -17,3 +17,7 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 organelle-manifest = { path = "../organelles/crates/organelle-manifest" }
 organelle-host = { path = "../organelles/crates/organelle-host" }
+# Follow-up 21: the reference organelles the `civic` binary
+# ships for its serve-time organelle link (crates/civic-tools).
+ref-ledger-append = { path = "../organelles/crates/ref-ledger-append" }
+ref-kv-store = { path = "../organelles/crates/ref-kv-store" }

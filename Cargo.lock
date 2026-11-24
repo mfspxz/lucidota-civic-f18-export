@@ -104,11 +104,15 @@ version = "0.1.0"
 dependencies = [
  "civic-core",
  "civic-host",
+ "civic-organelle",
  "civic-store",
  "ed25519-dalek",
  "hex",
+ "organelle-host",
  "organelle-manifest",
  "rand_core",
+ "ref-kv-store",
+ "ref-ledger-append",
  "serde",
  "serde_json",
 ]
@@ -328,6 +332,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 dependencies = [
  "getrandom",
+]
+
+[[package]]
+name = "ref-kv-store"
+version = "1.0.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ref-ledger-append"
+version = "1.0.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

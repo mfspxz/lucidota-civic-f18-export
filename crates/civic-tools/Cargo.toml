@@ -7,10 +7,14 @@ description = "Civic OS tools: the §35 conversion report generator, the benchma
 [dependencies]
 civic-core = { path = "../civic-core" }
 civic-host = { path = "../civic-host" }
+civic-organelle = { path = "../civic-organelle" }
 civic-store = { path = "../civic-store" }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
+organelle-host = { workspace = true }
 organelle-manifest = { workspace = true }
+ref-kv-store = { workspace = true }
+ref-ledger-append = { workspace = true }
 rand_core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

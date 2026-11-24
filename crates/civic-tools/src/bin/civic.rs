@@ -53,6 +53,16 @@
 //!   with whoever presents them — the file exchange's
 //!   discipline (`Kernel::import_op` re-execution) over
 //!   HTTP instead of over carried files (follow-up 14).
+//!   A deployment with an `organelles.json` serves with
+//!   the organelle host linked (`Host::start_with_
+//!   organelles`, or the combined opening when it is also
+//!   a node): the file declares the deployment's tool
+//!   bindings in the binding layer's own data shape, the
+//!   CLI registers the shipped organelles those bindings
+//!   name, and every binding is validated against the
+//!   live manifests by the host's existing `TypedBinding`
+//!   path before the deployment exists — a misdeclaration
+//!   refuses the start (follow-up 21).
 //! - `civic mesh …` is §27's optional infrastructure over
 //!   Phase 10's mesh, in the same projection idiom:
 //!   `mesh enable` provisions the deployment's node signing
@@ -100,8 +110,10 @@ use civic_core::{
 };
 use civic_host::http::HttpRequest;
 use civic_host::{Credential, Host, HostConfig};
+use civic_organelle::ToolBinding;
 use civic_store::AppendLogStore;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use organelle_host::Host as OrganelleHost;
 use organelle_manifest::MutationClass;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -1275,6 +1287,115 @@ fn cmd_mesh(rest: &[String]) -> Result<(), String> {
     }
 }
 
+// ---------------------------------------------------------------- organelles
+
+const ORGANELLES_FILE: &str = "organelles.json";
+
+/// CLI bookkeeping for a deployment's organelle link: the
+/// tool bindings the deployment declares and the write
+/// roots the organelle host approves. Deployment
+/// configuration in `mesh.json`'s idiom, with one deliberate
+/// difference: this file carries NO secret material — a
+/// binding names a capability an organelle manifest already
+/// requires; it invents no authority, and every binding is
+/// validated against the linked host's live manifests by
+/// the existing `TypedBinding` path before the deployment
+/// exists. The kernel never reads this file; the CLI
+/// resolves it at serve time, the way it derives the node
+/// identity from `mesh.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct OrganellesMeta {
+    version: u32,
+    /// The deployment's declared tool bindings, in the
+    /// binding layer's own data shape (declared-as-data by
+    /// its own doc, `crates/civic-organelle`).
+    #[serde(default)]
+    bindings: Vec<ToolBinding>,
+    /// Write roots the organelle host approves for
+    /// file-writing organelles, resolved against the
+    /// deployment directory when relative. Absent or empty:
+    /// no roots are approved, and a file-writing organelle
+    /// denies at the host — default-deny, receipted there.
+    #[serde(default)]
+    write_roots: Vec<String>,
+}
+
+fn read_organelles(dir: &Path) -> Result<OrganellesMeta, String> {
+    let path = dir.join(ORGANELLES_FILE);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))
+}
+
+/// The organelles this binary ships, by codon: reference
+/// organelles from the estate, linked at build time. The
+/// line drawn is deliberate — purely local, self-contained,
+/// no network, no credentials: `la` (ledger-append, the
+/// append-only JSONL ledger) and `kv` (kv-store, in-memory
+/// key-value). A binding naming any other codon refuses
+/// the start: a deployment cannot declare its way to an
+/// organelle the binary does not contain.
+fn shipped_organelle(codon: &str) -> Option<Arc<dyn organelle_host::Organelle>> {
+    match codon {
+        "la" => Some(ref_ledger_append::organelle()),
+        "kv" => Some(ref_kv_store::organelle()),
+        _ => None,
+    }
+}
+
+const SHIPPED_CODONS: &str = "la, kv";
+
+/// Build the deployment's organelle host from its declared
+/// configuration: register exactly the codons the bindings
+/// name (from the shipped set — a codon named twice
+/// registers once), then approve the declared write roots.
+/// Every failure refuses the start, typed, before any host
+/// exists: the same fail-closed shape as a torn `mesh.json`.
+/// The bindings themselves are NOT validated here — that is
+/// `TypedBinding::new`'s work inside the host's startup,
+/// where a misdeclaration refuses as `HostError::
+/// ToolBinding`; this builder only assembles what that
+/// validation will judge.
+fn build_organelle_host(
+    dir: &Path,
+    meta: &OrganellesMeta,
+) -> Result<(Arc<OrganelleHost>, Vec<ToolBinding>), String> {
+    let host = OrganelleHost::new();
+    let mut registered: Vec<&str> = Vec::new();
+    for binding in &meta.bindings {
+        if registered.contains(&binding.codon.as_str()) {
+            continue;
+        }
+        let organelle = shipped_organelle(&binding.codon).ok_or_else(|| {
+            format!(
+                "OrganelleNotShipped: codon {:?} is not shipped with this binary \
+                 (shipped: {SHIPPED_CODONS}); refusing to start",
+                binding.codon
+            )
+        })?;
+        host.register(organelle)
+            .map_err(|e| format!("cannot register codon {:?}: {e:?}", binding.codon))?;
+        registered.push(binding.codon.as_str());
+    }
+    if !meta.write_roots.is_empty() {
+        let roots: Vec<PathBuf> = meta
+            .write_roots
+            .iter()
+            .map(|r| {
+                let p = PathBuf::from(r);
+                if p.is_absolute() {
+                    p
+                } else {
+                    dir.join(p)
+                }
+            })
+            .collect();
+        host.set_write_roots(roots)
+            .map_err(|e| format!("cannot approve write roots from {ORGANELLES_FILE}: {e}"))?;
+    }
+    Ok((host, meta.bindings.clone()))
+}
+
 // ---------------------------------------------------------------- serve
 
 fn cmd_serve(dir: &Path) -> Result<(), String> {
@@ -1299,8 +1420,38 @@ fn cmd_serve(dir: &Path) -> Result<(), String> {
     } else {
         None
     };
-    let host = match mesh_node {
-        Some((node, identity)) => {
+    // Organelles (follow-up 21): a deployment holding an
+    // `organelles.json` serves with the organelle host
+    // linked — the bindings it declares are validated
+    // against the shipped organelles' live manifests by the
+    // host's `TypedBinding` path before the deployment
+    // exists, and a misdeclaration refuses the start. An
+    // `organelles.json` that exists but does not read, names
+    // an unshipped codon, or declares an unusable write root
+    // refuses the start the same way mesh's does: a
+    // deployment that believes it has a tools surface must
+    // not silently serve without one. No `organelles.json`:
+    // no organelle host is built and the openings below are
+    // exactly the ones follow-up 14 shipped.
+    let organelles = if dir.join(ORGANELLES_FILE).exists() {
+        let ometa = read_organelles(dir)?;
+        Some(build_organelle_host(dir, &ometa)?)
+    } else {
+        None
+    };
+    let host = match (mesh_node, organelles) {
+        (Some((node, identity)), Some((org_host, bindings))) => {
+            let declared = bindings.len();
+            let host =
+                Host::start_with_organelles_and_mesh(store, config, org_host, bindings, identity)
+                    .map_err(|e| format!("refusing to start: {e:?}"))?;
+            println!(
+                "civic serving tenant {} on {bind_addr} (mesh node {node}; tools: {declared} binding(s))",
+                meta.tenant
+            );
+            host
+        }
+        (Some((node, identity)), None) => {
             let host = Host::start_with_mesh(store, config, identity)
                 .map_err(|e| format!("refusing to start: {e:?}"))?;
             println!(
@@ -1309,7 +1460,17 @@ fn cmd_serve(dir: &Path) -> Result<(), String> {
             );
             host
         }
-        None => {
+        (None, Some((org_host, bindings))) => {
+            let declared = bindings.len();
+            let host = Host::start_with_organelles(store, config, org_host, bindings)
+                .map_err(|e| format!("refusing to start: {e:?}"))?;
+            println!(
+                "civic serving tenant {} on {bind_addr} (tools: {declared} binding(s))",
+                meta.tenant
+            );
+            host
+        }
+        (None, None) => {
             let host =
                 Host::start(store, config).map_err(|e| format!("refusing to start: {e:?}"))?;
             println!("civic serving tenant {} on {bind_addr}", meta.tenant);
