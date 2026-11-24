@@ -17,6 +17,14 @@ a PHASE 8 EVIDENCE block** — the invariants, already PROVEN at
 kernel level, are now also proven at the hosted deployment
 boundary (crates/civic-host). No state changed: what changed
 is the surface the proof covers.
+**Phase 10 update (2026-11-24): ST-03 and ST-06 each gained
+a PHASE 10 EVIDENCE block** — the multi-kernel boundary their
+earlier evidence blocks deferred to Phase 10 is discharged
+in its designed form: cross-node divergence surfaces as a
+preserved conflict, never a silent oversell or overwrite.
+No state changed: both invariants were PROVEN at the
+single-kernel boundary they claimed, and the mesh adds
+surfacing, not a stronger atomicity promise.
 Source-side fixes (where the reference app already repaired
 itself) are noted as such and do not change the target state.
 
@@ -202,6 +210,31 @@ Conversion receipts: `p3-001`…`p3-006`; commits `0970201`,
 (same as Phase 2's): the race serialises through one kernel —
 two kernels racing on shared storage is Phase 10's problem,
 named in journal `phase-3-events.md`.
+
+PHASE 10 EVIDENCE (2026-11-24)
+The boundary named above is discharged — in the only form
+the mesh honestly offers. `partition_capacity_overclaim_
+surfaces_as_conflict` (crates/civic-store/tests/mesh.rs):
+two sovereign kernels, partitioned, each claim the single
+seat of a capacity-1 occurrence; ST-03 holds on both
+(each node's claim is atomic against its own state). On
+heal, the second claim does NOT oversell and is NOT
+silently dropped: re-execution meets `CapacityExhausted`,
+the import classifies it as state divergence, and the
+over-claim is preserved as a conflict record naming the
+occurrence — the first holder keeps the seat, a human
+decides, and the decision itself composes ordinary
+commands (cancel the local hold, then `ResolveConflict`
+for the remote claim, which re-executes and lands). The
+global-capacity promise was never made by this invariant
+and is not made now: what Phase 10 adds is that a
+cross-node over-claim becomes *evidence* instead of an
+oversell. Workspace at the time of the run: 98/98 tests
+green, fmt + clippy clean. Conversion receipts:
+`p10-001`…`p10-004`; commits `7738386`, `f40b54e`. State
+unchanged: PROVEN (single-kernel atomicity, Phase 3) —
+this block records the mesh-boundary behaviour the
+earlier evidence deferred.
 
 STATE: PROVEN
 
@@ -473,6 +506,23 @@ is handed a finished revision or a typed denial. Boundary,
 stated plainly as in Phases 2–4: one kernel serialises the
 race; multi-kernel races are Phase 10's question. State
 unchanged: PROVEN. Receipt p7-003.
+
+PHASE 10 EVIDENCE (2026-11-24): the multi-kernel question
+is answered, and last-write-wins loses there too.
+`partition_divergent_edits_conflict_and_resolve`
+(crates/civic-store/tests/mesh.rs): two kernels revise the
+same document from the same base revision while
+partitioned; on heal, neither write overwrites the other —
+each node's re-execution of the other's revision meets the
+revision conflict, and the divergence is preserved as a
+conflict record holding the losing-side operation whole
+(command + origin receipt). Resolution is an explicit,
+capability-gated, receipted command; the Remote-wins path
+re-executes the preserved command with its expected
+revision translated, so even the *resolution* cannot
+silently overwrite — it must pass the same revision check
+a live writer faces. The record is retained after
+resolution. State unchanged: PROVEN. Receipt p10-003.
 
 ---
 

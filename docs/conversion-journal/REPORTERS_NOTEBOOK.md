@@ -582,3 +582,95 @@ path — installable by an operator, not yet by a pal. The
 machinery it would project (§25) all exists; the surface
 doesn't, and the journal says so instead of letting
 "Deployment C stood up" imply a friend could install it.
+
+## Phase 10 — mesh replication (2026-11-24)
+
+Interesting:
+The signed operation's format was already designed, the
+same way §34's chain designed Phase 2's lifecycle. An op
+is "the receipted command outcome" — and a receipt already
+carries actor, action, entity, revision and a chain
+position, so the envelope needed exactly three additions:
+the command verbatim, the principal in full, and the
+signature. §12's record list ("operation, local receipt,
+causal parent, sync state") is the op log's schema,
+written in the mission a phase before the code. Twice now
+the mission's artefacts have specified a later phase more
+precisely than the later phase's own planning did.
+
+Interesting:
+§12's six names waited two phases for their referents.
+LocalOnly/PendingReplication/Replicated/Conflict became
+Phase 9's four postures; RejectedRemote and Superseded —
+which Phase 9 refused to make entity states, because they
+are verdicts about *operations* — both earned their
+definitions here, in one design: RejectedRemote is the
+registry's verdict, Superseded is what a Local-wins
+resolution records on the losing op. The vocabulary was
+load-bearing: having the words already separated (posture
+vs verdict) is why the import outcome type fell out in
+one pass.
+
+Security:
+There is no mesh authorization code. That sentence is the
+phase's security story. Import's powers are exactly
+three: run `execute()`, write a registry record, write a
+conflict record. Every §37 hostile question about the
+mesh — bypasses kernel, unsigned events apply, admin
+bypasses capabilities — fails for the same reason: the
+door they imagine does not exist. The receiver's kernel
+denying a validly signed op is not an edge case in this
+design; it is the ordinary path, exercised by a test
+where the role grant simply hadn't arrived yet.
+
+Security:
+The capacity answer is a refusal to lie at a larger
+scale. Phase 3 made the last seat un-oversellable inside
+one kernel; the mesh does not counterfeit that guarantee
+across a partition. Both claims are honourable, both are
+receipted, and on heal the second becomes a conflict — a
+piece of evidence a human decides — instead of an
+oversell (both honoured) or a silent drop (one quietly
+dishonoured). §12's honesty rule, third application:
+LocalOnly couldn't be called Synced (Phase 9), a torn log
+couldn't be called intact (Phase 9), and two claims can't
+be called one seat (Phase 10).
+
+Bad result:
+Terminal verdicts burn out-of-order ops. The registry is
+never revised — that is what makes replays honest — so a
+reservation delivered before its role grant is
+RejectedRemote *forever*, even after the grant lands and
+the op would pass. The test asserts this rather than
+hiding it, and the journal names it, but it is a real
+cost: the design chose verdict-finality over delivery
+liveness, and a deployment that cannot promise in-order
+delivery will feel it. A re-verdict model (superseding a
+rejection with a later, receipted re-decision) is the
+obvious candidate and is deliberately unbuilt — it would
+need its own honesty analysis, because "the registry
+answers replays" stops being a simple sentence.
+
+Interesting:
+Posture turned out to have *births*. Phase 9's table
+governs transitions, and Synced/Conflicted were written
+as states only peer validation could produce — which, for
+an entity a node first learns about *from* a peer, means
+the record is created already standing in one. The table
+survived contact with the mesh unchanged; what needed
+writing down was that creation is not a transition. The
+one posture imports refuse to touch is a withdrawn
+LocalOnly: the operator's "not this entity" outranks a
+peer's traffic, while the conflict record — preservation
+being unconditional — is still written.
+
+Bad result (small):
+`RevokeFileAccess` carries a wart into the conflict
+machinery: its disputed-entity id is the *grant* id filed
+under the FileReference kind (grants have no posture of
+their own — Phase 9's exclusion). The record is
+inspectable and nothing is keyed by it, but a reader of a
+revocation conflict must know the id names a grant, not a
+file. Recorded in mesh.rs at the mapping; fixing it
+properly means giving FileAccessGrant a kind of its own,
+which Phase 9 excluded on purpose. Left as found, named.
