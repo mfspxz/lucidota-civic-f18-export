@@ -14,17 +14,17 @@
 //! (single-threaded `&mut self` commit = the transaction).
 
 use civic_core::capability::{CapabilityGrant, Membership, Role};
-use civic_core::domain::{Assignment, Organization, Project, WorkOrder};
+use civic_core::domain::{Assignment, Dependency, Milestone, Organization, Project, WorkOrder};
 use civic_core::id::{
-    AssignmentId, MembershipId, OrganizationId, PersonId, ProjectId, Revision, RoleId, TenantId,
-    WorkOrderId,
+    AssignmentId, DependencyId, MembershipId, MilestoneId, OrganizationId, PersonId, ProjectId,
+    Revision, RoleId, TenantId, WorkOrderId,
 };
 use civic_core::identity::{IdentityBinding, Person};
 use civic_core::receipt::Receipt;
 use civic_core::store::{
-    AssignmentStore, GrantStore, IdentityBindingStore, MembershipStore, OrganizationStore,
-    PersonStore, ProjectStore, ReceiptStore, Repository, RoleStore, StoreCapabilities, StoreError,
-    TenantStore, WorkOrderStore,
+    AssignmentStore, DependencyStore, GrantStore, IdentityBindingStore, MembershipStore,
+    MilestoneStore, OrganizationStore, PersonStore, ProjectStore, ReceiptStore, Repository,
+    RoleStore, StoreCapabilities, StoreError, TenantStore, WorkOrderStore,
 };
 use civic_core::tenant::Tenant;
 use sha2::{Digest, Sha256};
@@ -74,6 +74,8 @@ pub struct MemoryStore {
     projects: BTreeMap<Key, Project>,
     work_orders: BTreeMap<Key, WorkOrder>,
     assignments: BTreeMap<Key, Assignment>,
+    dependencies: BTreeMap<Key, Dependency>,
+    milestones: BTreeMap<Key, Milestone>,
     receipts: Vec<Receipt>,
     advertised: Option<StoreCapabilities>,
 }
@@ -111,6 +113,8 @@ impl MemoryStore {
             "projects": self.projects.values().collect::<Vec<_>>(),
             "work_orders": self.work_orders.values().collect::<Vec<_>>(),
             "assignments": self.assignments.values().collect::<Vec<_>>(),
+            "dependencies": self.dependencies.values().collect::<Vec<_>>(),
+            "milestones": self.milestones.values().collect::<Vec<_>>(),
             "receipts": self.receipts,
         });
         hex::encode(Sha256::digest(
@@ -397,6 +401,18 @@ impl AssignmentStore for MemoryStore {
             .find(|a| a.id == *id)
             .map(|a| a.tenant.clone()))
     }
+    fn assignments_for_work_order(
+        &self,
+        tenant: &TenantId,
+        work_order: &WorkOrderId,
+    ) -> Result<Vec<Assignment>, StoreError> {
+        Ok(self
+            .assignments
+            .values()
+            .filter(|a| a.tenant == *tenant && a.work_order == *work_order)
+            .cloned()
+            .collect())
+    }
     fn commit_assignment(
         &mut self,
         expected: Option<Revision>,
@@ -409,6 +425,88 @@ impl AssignmentStore for MemoryStore {
             "assignment",
         )?;
         self.assignments.insert(k, assignment);
+        Ok(())
+    }
+}
+
+impl DependencyStore for MemoryStore {
+    fn get_dependency(
+        &self,
+        tenant: &TenantId,
+        id: &DependencyId,
+    ) -> Result<Option<Dependency>, StoreError> {
+        Ok(self.dependencies.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_dependency(&self, id: &DependencyId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .dependencies
+            .values()
+            .find(|d| d.id == *id)
+            .map(|d| d.tenant.clone()))
+    }
+    fn dependencies_in_tenant(&self, tenant: &TenantId) -> Result<Vec<Dependency>, StoreError> {
+        Ok(self
+            .dependencies
+            .values()
+            .filter(|d| d.tenant == *tenant)
+            .cloned()
+            .collect())
+    }
+    fn commit_dependency(
+        &mut self,
+        expected: Option<Revision>,
+        dependency: Dependency,
+    ) -> Result<(), StoreError> {
+        let k = key(&dependency.tenant, dependency.id.as_str());
+        check_commit(
+            self.dependencies.get(&k).map(|d| d.revision),
+            expected,
+            "dependency",
+        )?;
+        self.dependencies.insert(k, dependency);
+        Ok(())
+    }
+    fn remove_dependency(
+        &mut self,
+        tenant: &TenantId,
+        id: &DependencyId,
+        expected: Revision,
+    ) -> Result<(), StoreError> {
+        let k = key(tenant, id.as_str());
+        let actual = self.dependencies.get(&k).map(|d| d.revision);
+        check_commit(actual, Some(expected), "dependency")?;
+        self.dependencies.remove(&k);
+        Ok(())
+    }
+}
+
+impl MilestoneStore for MemoryStore {
+    fn get_milestone(
+        &self,
+        tenant: &TenantId,
+        id: &MilestoneId,
+    ) -> Result<Option<Milestone>, StoreError> {
+        Ok(self.milestones.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_milestone(&self, id: &MilestoneId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .milestones
+            .values()
+            .find(|m| m.id == *id)
+            .map(|m| m.tenant.clone()))
+    }
+    fn commit_milestone(
+        &mut self,
+        expected: Option<Revision>,
+        milestone: Milestone,
+    ) -> Result<(), StoreError> {
+        let k = key(&milestone.tenant, milestone.id.as_str());
+        check_commit(
+            self.milestones.get(&k).map(|m| m.revision),
+            expected,
+            "milestone",
+        )?;
+        self.milestones.insert(k, milestone);
         Ok(())
     }
 }
@@ -535,6 +633,30 @@ fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
         "put_assignment" => {
             let a: Assignment = entity_from(entity)?;
             inner.commit_assignment(expected_for(a.revision), a)
+        }
+        "put_dependency" => {
+            let d: Dependency = entity_from(entity)?;
+            inner.commit_dependency(expected_for(d.revision), d)
+        }
+        "remove_dependency" => {
+            let tenant = TenantId::new(
+                entity["tenant"]
+                    .as_str()
+                    .ok_or_else(|| StoreError::Unavailable("removal lacks tenant".into()))?,
+            );
+            let id = DependencyId::new(
+                entity["id"]
+                    .as_str()
+                    .ok_or_else(|| StoreError::Unavailable("removal lacks id".into()))?,
+            );
+            let revision = entity["revision"]
+                .as_u64()
+                .ok_or_else(|| StoreError::Unavailable("removal lacks revision".into()))?;
+            inner.remove_dependency(&tenant, &id, Revision(revision))
+        }
+        "put_milestone" => {
+            let m: Milestone = entity_from(entity)?;
+            inner.commit_milestone(expected_for(m.revision), m)
         }
         "append_receipt" => {
             let r: Receipt = entity_from(entity)?;
@@ -781,6 +903,13 @@ impl AssignmentStore for AppendLogStore {
     fn locate_assignment(&self, id: &AssignmentId) -> Result<Option<TenantId>, StoreError> {
         self.inner.locate_assignment(id)
     }
+    fn assignments_for_work_order(
+        &self,
+        tenant: &TenantId,
+        work_order: &WorkOrderId,
+    ) -> Result<Vec<Assignment>, StoreError> {
+        self.inner.assignments_for_work_order(tenant, work_order)
+    }
     fn commit_assignment(
         &mut self,
         expected: Option<Revision>,
@@ -791,6 +920,78 @@ impl AssignmentStore for AppendLogStore {
             "put_assignment",
             assignment,
             self.inner.commit_assignment(expected, assignment.clone())
+        )
+    }
+}
+
+impl DependencyStore for AppendLogStore {
+    fn get_dependency(
+        &self,
+        tenant: &TenantId,
+        id: &DependencyId,
+    ) -> Result<Option<Dependency>, StoreError> {
+        self.inner.get_dependency(tenant, id)
+    }
+    fn locate_dependency(&self, id: &DependencyId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_dependency(id)
+    }
+    fn dependencies_in_tenant(&self, tenant: &TenantId) -> Result<Vec<Dependency>, StoreError> {
+        self.inner.dependencies_in_tenant(tenant)
+    }
+    fn commit_dependency(
+        &mut self,
+        expected: Option<Revision>,
+        dependency: Dependency,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_dependency",
+            dependency,
+            self.inner.commit_dependency(expected, dependency.clone())
+        )
+    }
+    fn remove_dependency(
+        &mut self,
+        tenant: &TenantId,
+        id: &DependencyId,
+        expected: Revision,
+    ) -> Result<(), StoreError> {
+        let result = self.inner.remove_dependency(tenant, id, expected);
+        if result.is_ok() {
+            self.log(
+                "remove_dependency",
+                serde_json::json!({
+                    "tenant": tenant.as_str(),
+                    "id": id.as_str(),
+                    "revision": expected.0,
+                }),
+            )?;
+        }
+        result
+    }
+}
+
+impl MilestoneStore for AppendLogStore {
+    fn get_milestone(
+        &self,
+        tenant: &TenantId,
+        id: &MilestoneId,
+    ) -> Result<Option<Milestone>, StoreError> {
+        self.inner.get_milestone(tenant, id)
+    }
+    fn locate_milestone(&self, id: &MilestoneId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_milestone(id)
+    }
+    fn commit_milestone(
+        &mut self,
+        expected: Option<Revision>,
+        milestone: Milestone,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_milestone",
+            milestone,
+            self.inner.commit_milestone(expected, milestone.clone())
         )
     }
 }
