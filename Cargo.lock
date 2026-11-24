@@ -48,6 +48,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "civic-project"
+version = "0.1.0"
+dependencies = [
+ "civic-core",
+ "civic-store",
+ "hex",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "civic-store"
 version = "0.1.0"
 dependencies = [
