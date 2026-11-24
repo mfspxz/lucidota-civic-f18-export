@@ -190,7 +190,10 @@ impl Command {
                         }
                     }
                 }
-                if configuration.role_definition(&configuration.admin_role).is_none() {
+                if configuration
+                    .role_definition(&configuration.admin_role)
+                    .is_none()
+                {
                     return Err(format!(
                         "admin_role {} is not among role_definitions",
                         configuration.admin_role

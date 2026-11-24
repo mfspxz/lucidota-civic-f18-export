@@ -20,8 +20,8 @@ pub mod tenant;
 pub mod verdict;
 
 pub use capability::{
-    Capability, CapabilityGrant, CapabilityRequest, Membership, MembershipState, ObjectScope,
-    Role, SubjectScope,
+    Capability, CapabilityGrant, CapabilityRequest, Membership, MembershipState, ObjectScope, Role,
+    SubjectScope,
 };
 pub use command::{Command, Request};
 pub use domain::{Assignment, AssignmentState, Organization, Project, WorkOrder, WorkOrderState};
@@ -32,7 +32,7 @@ pub use id::{
 pub use identity::{AuthenticatedPrincipal, IdentityAssurance, IdentityBinding, Person};
 pub use kernel::{BindError, Kernel};
 pub use policy::TenantPolicy;
-pub use receipt::{verify_chain, Receipt, ReceiptEvent};
+pub use receipt::{verify_chain, Receipt, ReceiptDraft, ReceiptEvent};
 pub use store::Repository;
 pub use tenant::{RoleDefinition, Tenant, TenantBoundary, TenantConfiguration, TenantContext};
 pub use verdict::{

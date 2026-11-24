@@ -99,9 +99,7 @@ impl Capability {
             // the subject, when there is one, must be the principal.
             // A command with no subject is not acting on anyone
             // else, so it is not blocked.
-            SubjectScope::SelfOnly => {
-                req.subject.is_none() || req.subject == Some(req.principal)
-            }
+            SubjectScope::SelfOnly => req.subject.is_none() || req.subject == Some(req.principal),
             SubjectScope::SpecificPerson(p) => req.principal == p,
         }
     }

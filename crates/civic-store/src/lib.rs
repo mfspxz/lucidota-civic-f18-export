@@ -23,8 +23,8 @@ use civic_core::identity::{IdentityBinding, Person};
 use civic_core::receipt::Receipt;
 use civic_core::store::{
     AssignmentStore, GrantStore, IdentityBindingStore, MembershipStore, OrganizationStore,
-    PersonStore, ProjectStore, ReceiptStore, Repository, RoleStore, StoreCapabilities,
-    StoreError, TenantStore, WorkOrderStore,
+    PersonStore, ProjectStore, ReceiptStore, Repository, RoleStore, StoreCapabilities, StoreError,
+    TenantStore, WorkOrderStore,
 };
 use civic_core::tenant::Tenant;
 use sha2::{Digest, Sha256};
@@ -147,11 +147,7 @@ impl TenantStore for MemoryStore {
 }
 
 impl PersonStore for MemoryStore {
-    fn get_person(
-        &self,
-        tenant: &TenantId,
-        id: &PersonId,
-    ) -> Result<Option<Person>, StoreError> {
+    fn get_person(&self, tenant: &TenantId, id: &PersonId) -> Result<Option<Person>, StoreError> {
         Ok(self.persons.get(&key(tenant, id.as_str())).cloned())
     }
     fn locate_person(&self, id: &PersonId) -> Result<Option<TenantId>, StoreError> {
@@ -187,7 +183,11 @@ impl IdentityBindingStore for MemoryStore {
         binding: IdentityBinding,
     ) -> Result<(), StoreError> {
         let k = key(&binding.tenant, &binding.id.clone());
-        check_commit(self.bindings.get(&k).map(|b| b.revision), expected, "binding")?;
+        check_commit(
+            self.bindings.get(&k).map(|b| b.revision),
+            expected,
+            "binding",
+        )?;
         self.bindings.insert(k, binding);
         Ok(())
     }
@@ -213,10 +213,7 @@ impl OrganizationStore for MemoryStore {
     ) -> Result<Option<Organization>, StoreError> {
         Ok(self.organizations.get(&key(tenant, id.as_str())).cloned())
     }
-    fn locate_organization(
-        &self,
-        id: &OrganizationId,
-    ) -> Result<Option<TenantId>, StoreError> {
+    fn locate_organization(&self, id: &OrganizationId) -> Result<Option<TenantId>, StoreError> {
         Ok(self
             .organizations
             .values()
@@ -283,11 +280,7 @@ impl MembershipStore for MemoryStore {
 }
 
 impl RoleStore for MemoryStore {
-    fn get_role_by_name(
-        &self,
-        tenant: &TenantId,
-        name: &str,
-    ) -> Result<Option<Role>, StoreError> {
+    fn get_role_by_name(&self, tenant: &TenantId, name: &str) -> Result<Option<Role>, StoreError> {
         Ok(self.roles.get(&key(tenant, name)).cloned())
     }
     fn get_role(&self, tenant: &TenantId, id: &RoleId) -> Result<Option<Role>, StoreError> {
@@ -474,9 +467,13 @@ impl AppendLogStore {
 
     fn log(&mut self, op: &str, entity: serde_json::Value) -> Result<(), StoreError> {
         let line = serde_json::json!({ "op": op, "entity": entity });
-        writeln!(self.writer, "{}", serde_json::to_string(&line).expect("log line"))
-            .and_then(|_| self.writer.flush())
-            .map_err(|e| StoreError::Unavailable(format!("write log: {e}")))
+        writeln!(
+            self.writer,
+            "{}",
+            serde_json::to_string(&line).expect("log line")
+        )
+        .and_then(|_| self.writer.flush())
+        .map_err(|e| StoreError::Unavailable(format!("write log: {e}")))
     }
 }
 
@@ -488,16 +485,14 @@ fn expected_for(revision: Revision) -> Option<Revision> {
     }
 }
 
-fn entity_from<T: serde::de::DeserializeOwned>(
-    e: &serde_json::Value,
-) -> Result<T, StoreError> {
+fn entity_from<T: serde::de::DeserializeOwned>(e: &serde_json::Value) -> Result<T, StoreError> {
     serde_json::from_value(e.clone())
         .map_err(|x| StoreError::Unavailable(format!("log entity: {x}")))
 }
 
 fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
-    let v: serde_json::Value =
-        serde_json::from_str(line).map_err(|e| StoreError::Unavailable(format!("log parse: {e}")))?;
+    let v: serde_json::Value = serde_json::from_str(line)
+        .map_err(|e| StoreError::Unavailable(format!("log parse: {e}")))?;
     let op = v["op"].as_str().unwrap_or("");
     let entity = &v["entity"];
     match op {
@@ -545,9 +540,7 @@ fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
             let r: Receipt = entity_from(entity)?;
             inner.append_receipt(r)
         }
-        other => Err(StoreError::Unavailable(format!(
-            "unknown log op {other}"
-        ))),
+        other => Err(StoreError::Unavailable(format!("unknown log op {other}"))),
     }
 }
 
@@ -555,10 +548,7 @@ macro_rules! delegate {
     ($this:expr, $op:expr, $entity:expr, $call:expr) => {{
         let result = $call;
         if result.is_ok() {
-            let logged = $this.log($op, serde_json::to_value(&$entity).expect("entity"));
-            if let Err(e) = logged {
-                return Err(e);
-            }
+            $this.log($op, serde_json::to_value(&$entity).expect("entity"))?;
         }
         result
     }};
@@ -586,11 +576,7 @@ impl TenantStore for AppendLogStore {
 }
 
 impl PersonStore for AppendLogStore {
-    fn get_person(
-        &self,
-        tenant: &TenantId,
-        id: &PersonId,
-    ) -> Result<Option<Person>, StoreError> {
+    fn get_person(&self, tenant: &TenantId, id: &PersonId) -> Result<Option<Person>, StoreError> {
         self.inner.get_person(tenant, id)
     }
     fn locate_person(&self, id: &PersonId) -> Result<Option<TenantId>, StoreError> {
@@ -647,10 +633,7 @@ impl OrganizationStore for AppendLogStore {
     ) -> Result<Option<Organization>, StoreError> {
         self.inner.get_organization(tenant, id)
     }
-    fn locate_organization(
-        &self,
-        id: &OrganizationId,
-    ) -> Result<Option<TenantId>, StoreError> {
+    fn locate_organization(&self, id: &OrganizationId) -> Result<Option<TenantId>, StoreError> {
         self.inner.locate_organization(id)
     }
     fn commit_organization(
@@ -700,11 +683,7 @@ impl MembershipStore for AppendLogStore {
 }
 
 impl RoleStore for AppendLogStore {
-    fn get_role_by_name(
-        &self,
-        tenant: &TenantId,
-        name: &str,
-    ) -> Result<Option<Role>, StoreError> {
+    fn get_role_by_name(&self, tenant: &TenantId, name: &str) -> Result<Option<Role>, StoreError> {
         self.inner.get_role_by_name(tenant, name)
     }
     fn get_role(&self, tenant: &TenantId, id: &RoleId) -> Result<Option<Role>, StoreError> {

@@ -16,15 +16,13 @@
 //! No stage may be bypassed, by any client, automation, or admin
 //! (§24, §29). `Unknown` at any stage means no mutation.
 
-use crate::capability::{
-    Capability, CapabilityGrant, CapabilityRequest, MembershipState,
-};
+use crate::capability::{Capability, CapabilityGrant, CapabilityRequest, MembershipState};
 use crate::command::{object_type_for_action, Command, Request};
 use crate::domain::{Assignment, AssignmentState, WorkOrder, WorkOrderState};
 use crate::id::{PersonId, Revision, RoleId, TenantId};
 use crate::identity::AuthenticatedPrincipal;
 use crate::policy::PolicyOutcome;
-use crate::receipt::{Receipt, ReceiptEvent};
+use crate::receipt::{Receipt, ReceiptDraft, ReceiptEvent};
 use crate::store::{Repository, StoreError};
 use crate::tenant::{RoleDefinition, Tenant};
 use crate::verdict::{
@@ -99,9 +97,7 @@ impl<S: Repository> Kernel<S> {
             Ok(Some(t)) => t,
             Ok(None) => return ExecutionOutcome::Denied(DenyReason::UnknownTenant),
             Err(e) => {
-                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
-                    "{e:?}"
-                )))
+                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
             }
         };
         // Stage 2 — authentication (§5).
@@ -142,9 +138,7 @@ impl<S: Repository> Kernel<S> {
         let effective = match self.effective_capabilities(&tenant_id, &principal.person_id) {
             Ok(c) => c,
             Err(e) => {
-                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
-                    "{e:?}"
-                )))
+                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
             }
         };
         let required = req.command.required_capability();
@@ -183,7 +177,11 @@ impl<S: Repository> Kernel<S> {
                 resolvable.insert(a.clone());
             }
         }
-        match tenant.configuration.policy.evaluate(required.action, &resolvable) {
+        match tenant
+            .configuration
+            .policy
+            .evaluate(required.action, &resolvable)
+        {
             PolicyOutcome::Deny(detail) => {
                 return self.deny_receipted(
                     &tenant_id,
@@ -261,9 +259,7 @@ impl<S: Repository> Kernel<S> {
         let grants = match self.store.grants_for(&tenant_id, &principal.person_id) {
             Ok(g) => g,
             Err(e) => {
-                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
-                    "{e:?}"
-                )))
+                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
             }
         };
         let cap_req = CapabilityRequest {
@@ -288,9 +284,7 @@ impl<S: Repository> Kernel<S> {
             }
             Ok(None) => {}
             Err(e) => {
-                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
-                    "{e:?}"
-                )))
+                return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}")))
             }
         }
         let admin_def = match configuration.role_definition(&configuration.admin_role) {
@@ -329,23 +323,18 @@ impl<S: Repository> Kernel<S> {
                 return self.map_store_error(e, "grant");
             }
         }
-        match self.append_receipt(
-            ReceiptEvent::TenantCreated,
-            &tenant_id,
-            &principal.person_id,
-            "tenant.create",
-            tenant_id.as_str(),
-            1,
-            now,
-            &format!(
-                "founder={} name={}",
-                founder, configuration.display_name
-            ),
-        ) {
+        match self.append_receipt(ReceiptDraft {
+            event: ReceiptEvent::TenantCreated,
+            tenant: tenant_id.clone(),
+            actor: principal.person_id.clone(),
+            action: "tenant.create".to_string(),
+            entity: tenant_id.to_string(),
+            revision: 1,
+            timestamp: now,
+            detail: format!("founder={} name={}", founder, configuration.display_name),
+        }) {
             Ok(r) => ExecutionOutcome::Executed(r),
-            Err(e) => ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
-                "{e:?}"
-            ))),
+            Err(e) => ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}"))),
         }
     }
 
@@ -574,10 +563,7 @@ impl<S: Repository> Kernel<S> {
                 m.roles.push(role.clone());
                 m.revision = m.revision.next();
                 let new_rev = m.revision.0;
-                if let Err(e) = self
-                    .store
-                    .commit_membership(Some(*expected_revision), m)
-                {
+                if let Err(e) = self.store.commit_membership(Some(*expected_revision), m) {
                     return self.map_store_error(e, "membership");
                 }
                 self.executed(
@@ -778,10 +764,7 @@ impl<S: Repository> Kernel<S> {
                 a.state = AssignmentState::Accepted;
                 a.revision = a.revision.next();
                 let new_rev = a.revision.0;
-                if let Err(e) = self
-                    .store
-                    .commit_assignment(Some(*expected_revision), a)
-                {
+                if let Err(e) = self.store.commit_assignment(Some(*expected_revision), a) {
                     return self.map_store_error(e, "assignment");
                 }
                 self.executed(
@@ -864,10 +847,7 @@ impl<S: Repository> Kernel<S> {
                 wo.state = WorkOrderState::Completed;
                 wo.revision = wo.revision.next();
                 let new_rev = wo.revision.0;
-                if let Err(e) = self
-                    .store
-                    .commit_work_order(Some(*expected_revision), wo)
-                {
+                if let Err(e) = self.store.commit_work_order(Some(*expected_revision), wo) {
                     return self.map_store_error(e, "work order");
                 }
                 self.executed(
@@ -913,10 +893,7 @@ impl<S: Repository> Kernel<S> {
                 wo.state = WorkOrderState::Verified;
                 wo.revision = wo.revision.next();
                 let new_rev = wo.revision.0;
-                if let Err(e) = self
-                    .store
-                    .commit_work_order(Some(*expected_revision), wo)
-                {
+                if let Err(e) = self.store.commit_work_order(Some(*expected_revision), wo) {
                     return self.map_store_error(e, "work order");
                 }
                 self.executed(
@@ -963,38 +940,13 @@ impl<S: Repository> Kernel<S> {
         Ok(caps)
     }
 
-    fn append_receipt(
-        &mut self,
-        event: ReceiptEvent,
-        tenant: &TenantId,
-        actor: &PersonId,
-        action: &str,
-        entity: &str,
-        revision: u64,
-        now: i64,
-        detail: &str,
-    ) -> Result<Receipt, StoreError> {
+    fn append_receipt(&mut self, draft: ReceiptDraft) -> Result<Receipt, StoreError> {
         let existing = self.store.receipts()?;
         let (seq, prev) = match existing.last() {
             Some(r) => (r.seq + 1, r.id.clone()),
             None => (0, "GENESIS".to_string()),
         };
-        let id = Receipt::compute_id(
-            seq, &prev, event, tenant, actor, action, entity, revision, now, detail,
-        );
-        let receipt = Receipt {
-            seq,
-            id,
-            prev,
-            event,
-            tenant: tenant.clone(),
-            actor: actor.clone(),
-            action: action.to_string(),
-            entity: entity.to_string(),
-            revision,
-            timestamp: now,
-            detail: detail.to_string(),
-        };
+        let receipt = Receipt::seal(draft, seq, prev);
         self.store.append_receipt(receipt.clone())?;
         Ok(receipt)
     }
@@ -1011,20 +963,18 @@ impl<S: Repository> Kernel<S> {
         now: i64,
         detail: &str,
     ) -> ExecutionOutcome {
-        match self.append_receipt(
+        match self.append_receipt(ReceiptDraft {
             event,
-            tenant,
-            &principal.person_id,
-            cmd.required_capability().action,
-            entity,
+            tenant: tenant.clone(),
+            actor: principal.person_id.clone(),
+            action: cmd.required_capability().action.to_string(),
+            entity: entity.to_string(),
             revision,
-            now,
-            detail,
-        ) {
+            timestamp: now,
+            detail: detail.to_string(),
+        }) {
             Ok(r) => ExecutionOutcome::Executed(r),
-            Err(e) => ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
-                "{e:?}"
-            ))),
+            Err(e) => ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!("{e:?}"))),
         }
     }
 
@@ -1041,16 +991,16 @@ impl<S: Repository> Kernel<S> {
         let actor = principal
             .map(|p| p.person_id.clone())
             .unwrap_or_else(|| PersonId::new("unauthenticated"));
-        let _ = self.append_receipt(
-            ReceiptEvent::AuthorizationDenied,
-            tenant,
-            &actor,
-            cmd.required_capability().action,
-            "",
-            0,
-            now,
-            &format!("{reason:?}"),
-        );
+        let _ = self.append_receipt(ReceiptDraft {
+            event: ReceiptEvent::AuthorizationDenied,
+            tenant: tenant.clone(),
+            actor,
+            action: cmd.required_capability().action.to_string(),
+            entity: String::new(),
+            revision: 0,
+            timestamp: now,
+            detail: format!("{reason:?}"),
+        });
         ExecutionOutcome::Denied(reason)
     }
 

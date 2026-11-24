@@ -67,9 +67,55 @@ pub struct Receipt {
     pub detail: String,
 }
 
+/// A receipt before it is sealed into the chain: everything
+/// except `seq`, `prev`, and the content `id`, which the chain
+/// position determines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptDraft {
+    pub event: ReceiptEvent,
+    pub tenant: TenantId,
+    pub actor: PersonId,
+    pub action: String,
+    pub entity: String,
+    pub revision: u64,
+    pub timestamp: i64,
+    pub detail: String,
+}
+
 impl Receipt {
+    /// Seal a draft at a chain position: compute the content id
+    /// and produce the receipt.
+    pub fn seal(draft: ReceiptDraft, seq: u64, prev: String) -> Receipt {
+        let id = Self::compute_id(
+            seq,
+            &prev,
+            draft.event,
+            &draft.tenant,
+            &draft.actor,
+            &draft.action,
+            &draft.entity,
+            draft.revision,
+            draft.timestamp,
+            &draft.detail,
+        );
+        Receipt {
+            seq,
+            id,
+            prev,
+            event: draft.event,
+            tenant: draft.tenant,
+            actor: draft.actor,
+            action: draft.action,
+            entity: draft.entity,
+            revision: draft.revision,
+            timestamp: draft.timestamp,
+            detail: draft.detail,
+        }
+    }
+
     /// Compute the content id for a receipt body.
-    pub fn compute_id(
+    #[allow(clippy::too_many_arguments)]
+    fn compute_id(
         seq: u64,
         prev: &str,
         event: ReceiptEvent,

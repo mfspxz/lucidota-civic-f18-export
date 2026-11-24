@@ -61,11 +61,7 @@ pub trait TenantStore {
 }
 
 pub trait PersonStore {
-    fn get_person(
-        &self,
-        tenant: &TenantId,
-        id: &PersonId,
-    ) -> Result<Option<Person>, StoreError>;
+    fn get_person(&self, tenant: &TenantId, id: &PersonId) -> Result<Option<Person>, StoreError>;
     fn locate_person(&self, id: &PersonId) -> Result<Option<TenantId>, StoreError>;
     fn commit_person(
         &mut self,
@@ -98,10 +94,7 @@ pub trait OrganizationStore {
         tenant: &TenantId,
         id: &OrganizationId,
     ) -> Result<Option<Organization>, StoreError>;
-    fn locate_organization(
-        &self,
-        id: &OrganizationId,
-    ) -> Result<Option<TenantId>, StoreError>;
+    fn locate_organization(&self, id: &OrganizationId) -> Result<Option<TenantId>, StoreError>;
     fn commit_organization(
         &mut self,
         expected: Option<Revision>,
@@ -129,11 +122,7 @@ pub trait MembershipStore {
 }
 
 pub trait RoleStore {
-    fn get_role_by_name(
-        &self,
-        tenant: &TenantId,
-        name: &str,
-    ) -> Result<Option<Role>, StoreError>;
+    fn get_role_by_name(&self, tenant: &TenantId, name: &str) -> Result<Option<Role>, StoreError>;
     fn get_role(&self, tenant: &TenantId, id: &RoleId) -> Result<Option<Role>, StoreError>;
     fn commit_role(&mut self, expected: Option<Revision>, role: Role) -> Result<(), StoreError>;
 }
@@ -149,11 +138,8 @@ pub trait GrantStore {
 }
 
 pub trait ProjectStore {
-    fn get_project(
-        &self,
-        tenant: &TenantId,
-        id: &ProjectId,
-    ) -> Result<Option<Project>, StoreError>;
+    fn get_project(&self, tenant: &TenantId, id: &ProjectId)
+        -> Result<Option<Project>, StoreError>;
     fn locate_project(&self, id: &ProjectId) -> Result<Option<TenantId>, StoreError>;
     fn commit_project(
         &mut self,

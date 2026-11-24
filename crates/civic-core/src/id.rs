@@ -47,9 +47,7 @@ id_type!(RoleId);
 /// increments by exactly 1 per committed mutation. Every mutation
 /// carries an expected revision; a stale writer gets a typed
 /// conflict, never a silent overwrite (ST-06, mission §23).
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Revision(pub u64);
 
 impl Revision {
