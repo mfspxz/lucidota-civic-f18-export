@@ -44,6 +44,26 @@
 //! (`published_content`); the receipt export is gated by the
 //! host to the principal's own tenant, a transport rule that
 //! is stricter than the kernel method it wraps, never wider.
+//!
+//! Organelle tools (follow-up 4) are the same shape, one
+//! boundary further out. A deployment started with
+//! `Host::start_with_organelles` links an organelle host and a
+//! set of declared tool bindings; a `POST /t/{tenant}/tools/
+//! {codon}/{op}` request is then served by gathering the
+//! caller's effective capabilities from the kernel (the
+//! pipeline's own computation, exposed as a read) and minting
+//! through civic-organelle's `TypedBinding` — the capability
+//! values are evaluated on this side, and only the confined,
+//! single-use, audience-bound grant crosses. The organelle
+//! host's receipt id returns in the response body: the civic
+//! request and the host-side execution are receipted end to
+//! end, and a minting-stage refusal renders as the binding's
+//! typed denial with no organelle call made. A deployment
+//! with no declared bindings has no tools surface (the route
+//! answers 404), and a binding that misdescribes the linked
+//! organelle host refuses startup — F-02's shape, again:
+//! configuration absence or error narrows the surface to
+//! zero, never wider.
 
 pub mod http;
 
@@ -51,10 +71,13 @@ use civic_core::capability::CapabilityGrant;
 use civic_core::identity::IdentityAssurance;
 use civic_core::{
     AuthenticatedPrincipal, BindError, Command, ContentDocumentId, DenyReason, ExecutionOutcome,
-    IdentityBinding, Kernel, ReadOutcome, Receipt, Repository, Request, TenantId,
+    IdentityBinding, Kernel, PersonId, ReadOutcome, Receipt, Repository, Request, TenantId,
 };
+use civic_organelle::{BindingDenial, DenyKind, ToolBinding, ToolRequest, TypedBinding};
 use civic_store::{AppendLogStore, MemoryStore};
 use http::{HttpRequest, HttpResponse};
+use organelle_host::Host as OrganelleHost;
+use organelle_manifest::Transport;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -127,6 +150,12 @@ pub enum HostError {
     ProviderMismatch { tenant: TenantId, binding: String },
     /// The kernel refused the store (ST-02 bind checks).
     KernelBind(BindError),
+    /// A declared tool binding misdescribes the organelle
+    /// host it binds to (unregistered codon, missing op, a
+    /// capability name the manifest does not require): the
+    /// deployment refuses to start rather than serve a tools
+    /// surface wider or other than the contracts support.
+    ToolBinding(String),
     /// A store operation failed during startup.
     Store(String),
 }
@@ -135,6 +164,10 @@ pub struct Host<S: Repository + Send + 'static> {
     kernel: Mutex<Kernel<S>>,
     credentials: Vec<Credential>,
     host_routes: BTreeMap<String, TenantId>,
+    /// The declared organelle tool bindings, validated against
+    /// the linked organelle host at startup. `None` is a
+    /// deployment with no tools surface at all.
+    tools: Option<Arc<TypedBinding>>,
 }
 
 impl<S: Repository + Send + 'static> Host<S> {
@@ -146,7 +179,31 @@ impl<S: Repository + Send + 'static> Host<S> {
     /// store as it now stands, and only then bind the kernel
     /// (which runs its own ST-02 capability checks). Any
     /// failure aborts startup; there is no degraded mode.
-    pub fn start(mut store: S, config: HostConfig) -> Result<Self, HostError> {
+    pub fn start(store: S, config: HostConfig) -> Result<Self, HostError> {
+        Self::start_impl(store, config, None)
+    }
+
+    /// Start a hosted deployment with an organelle host linked
+    /// (follow-up 4): the deployment's declared tool bindings
+    /// are validated against the organelle host's live
+    /// manifests before the deployment exists — a binding that
+    /// misdescribes them refuses startup with
+    /// `HostError::ToolBinding`. An empty binding set links
+    /// the organelle host but declares no tools surface.
+    pub fn start_with_organelles(
+        store: S,
+        config: HostConfig,
+        organelles: Arc<OrganelleHost>,
+        tool_bindings: Vec<ToolBinding>,
+    ) -> Result<Self, HostError> {
+        Self::start_impl(store, config, Some((organelles, tool_bindings)))
+    }
+
+    fn start_impl(
+        mut store: S,
+        config: HostConfig,
+        organelles: Option<(Arc<OrganelleHost>, Vec<ToolBinding>)>,
+    ) -> Result<Self, HostError> {
         if config.credentials.is_empty() {
             return Err(HostError::NoAuthMaterial);
         }
@@ -207,10 +264,27 @@ impl<S: Repository + Send + 'static> Host<S> {
         }
 
         let kernel = Kernel::bind(store, config.bootstrap_grants).map_err(HostError::KernelBind)?;
+
+        // The tools surface binds last and fails the same way
+        // everything else here fails: at startup, by refusal.
+        // `TypedBinding::new` checks every declared binding
+        // against the organelle host's live manifests (codon
+        // registered, op exists, the manifest's required
+        // capability equals the declared name) — a deployment
+        // whose tools surface misdescribes its contracts does
+        // not exist.
+        let tools = match organelles {
+            Some((organelle_host, bindings)) if !bindings.is_empty() => Some(Arc::new(
+                TypedBinding::new(organelle_host, Transport::Native, bindings)
+                    .map_err(|e| HostError::ToolBinding(e.0))?,
+            )),
+            _ => None,
+        };
         Ok(Self {
             kernel: Mutex::new(kernel),
             credentials: config.credentials,
             host_routes: config.host_routes,
+            tools,
         })
     }
 
@@ -296,6 +370,7 @@ impl<S: Repository + Send + 'static> Host<S> {
             ["commands"] => self.handle_commands(path_tenant, req, now),
             ["receipts"] => self.handle_receipts(path_tenant, req),
             ["content", document] => self.handle_content(path_tenant, document, req),
+            ["tools", codon, op] => self.handle_tool(path_tenant, codon, op, req, now),
             _ => HttpResponse::json(404, &serde_json::json!({ "error": "no such route" })),
         }
     }
@@ -406,6 +481,98 @@ impl<S: Repository + Send + 'static> Host<S> {
         )
     }
 
+    /// One organelle tool invocation (follow-up 4):
+    /// `POST /t/{tenant}/tools/{codon}/{op}`.
+    ///
+    /// The composition point the binding crate named: this
+    /// handler gathers the caller's effective capabilities
+    /// from the kernel — the pipeline's own computation, read
+    /// under the same lock the command pipeline serialises
+    /// behind — then releases the kernel and mints through
+    /// the `TypedBinding`. Capability evaluation happens in
+    /// the binding, against the concrete invocation; organelle
+    /// execution never holds the kernel lock, and no capability
+    /// value crosses into the organelle host — only the
+    /// confined grant does. The response body is the binding's
+    /// own verdict type, verbatim: a `ToolOutcome` carrying
+    /// the organelle host's receipt id, or a `BindingDenial`
+    /// naming the fence that refused.
+    fn handle_tool(
+        &self,
+        path_tenant: Option<&str>,
+        codon: &str,
+        op: &str,
+        req: &HttpRequest,
+        now: i64,
+    ) -> HttpResponse {
+        if req.method != "POST" {
+            return HttpResponse::json(405, &serde_json::json!({ "error": "method not allowed" }));
+        }
+        let tools = match &self.tools {
+            Some(t) => Arc::clone(t),
+            // No bindings were declared at startup: this
+            // deployment has no tools surface, in exactly the
+            // way it has no other undeclared route.
+            None => {
+                return HttpResponse::json(
+                    404,
+                    &serde_json::json!({ "error": "no tools surface in this deployment" }),
+                )
+            }
+        };
+        let tenant = match self.select_tenant(path_tenant, req) {
+            Ok(t) => t,
+            Err(reason) => return outcome_response(ExecutionOutcome::Denied(reason)),
+        };
+        let call: ToolCallBody = match serde_json::from_slice(&req.body) {
+            Ok(c) => c,
+            Err(e) => {
+                return outcome_response(ExecutionOutcome::Denied(DenyReason::SchemaInvalid(
+                    format!("tool call body is not a typed tool-call projection: {e}"),
+                )))
+            }
+        };
+        let (principal, effective) = {
+            let kernel = self.kernel.lock().expect("kernel lock");
+            // A tool invocation is a mutation-side act: no
+            // principal, no call — the kernel's own verdict
+            // type renders the refusal, as everywhere here.
+            let principal = match self.resolve_principal(&kernel, req) {
+                None => {
+                    return outcome_response(ExecutionOutcome::Denied(DenyReason::Unauthenticated))
+                }
+                Some(p) => p,
+            };
+            let effective = match kernel.effective_capabilities(&tenant, &principal.person_id) {
+                Ok(caps) => caps,
+                Err(e) => {
+                    return HttpResponse::json(
+                        503,
+                        &serde_json::json!({
+                            "error": format!("effective capability read unavailable: {e:?}")
+                        }),
+                    )
+                }
+            };
+            (principal, effective)
+        };
+        let tool_req = ToolRequest {
+            principal,
+            tenant,
+            object_id: call.object_id,
+            subject: call.subject,
+            input: call.input,
+            now,
+        };
+        match tools.invoke(&effective, codon, op, &tool_req) {
+            Ok(outcome) => HttpResponse::json(
+                200,
+                &serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null),
+            ),
+            Err(denial) => tool_denial_response(denial),
+        }
+    }
+
     /// All receipts in the store, in chain order. An operator
     /// surface for tests and verification — not routed over
     /// HTTP (the routed export above is tenant-gated).
@@ -474,6 +641,38 @@ impl Host<AppendLogStore> {
         let kernel = self.kernel.lock().expect("kernel lock");
         kernel.store().digest()
     }
+}
+
+/// The wire shape of one tool invocation: the organelle's
+/// input, plus the two scope witnesses the binding evaluates
+/// a capability against — the object the invocation acts on
+/// and the person it acts on, when it acts on either.
+#[derive(Deserialize)]
+struct ToolCallBody {
+    #[serde(default)]
+    input: serde_json::Value,
+    #[serde(default)]
+    object_id: Option<String>,
+    #[serde(default)]
+    subject: Option<PersonId>,
+}
+
+/// Render a binding verdict as the HTTP response, under the
+/// same convention as `outcome_response`: the verdict IS the
+/// body (the `BindingDenial` projection, naming the fence and
+/// carrying the host receipt id when the refusal happened at
+/// the organelle host), and the status is a transport summary
+/// of it.
+fn tool_denial_response(denial: BindingDenial) -> HttpResponse {
+    let status = match denial.kind {
+        DenyKind::UnknownTool => 404,
+        DenyKind::HostFailed => 502,
+        _ => 403,
+    };
+    HttpResponse::json(
+        status,
+        &serde_json::to_value(&denial).unwrap_or(serde_json::Value::Null),
+    )
 }
 
 /// Render a kernel verdict as the HTTP response: the verdict

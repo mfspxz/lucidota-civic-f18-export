@@ -41,11 +41,14 @@
 //!
 //! What this binding deliberately does NOT do: it does not move the
 //! §24 pipeline into the host (the Phase 1 verdict stands — the
-//! pipeline is native), and it does not fetch effective capabilities:
-//! `Kernel::effective_capabilities` is private, so the caller passes
-//! the principal's effective set in. The composition point (a caller
-//! that already holds the set — role definitions, bootstrap grants)
-//! is named here rather than widened in the kernel by this crate.
+//! pipeline is native), and it does not fetch effective capabilities
+//! itself: the caller passes the principal's effective set in, and
+//! this crate stays a pure evaluation layer over that input. The
+//! composition point this crate originally named — who gathers the
+//! set — is closed by follow-up 4: the kernel exposes
+//! `Kernel::effective_capabilities` as a read (the pipeline's own
+//! computation, conferring no authority), and civic-host gathers
+//! the caller's set per request and mints through this binding.
 
 use civic_core::{
     AuthenticatedPrincipal, Capability, CapabilityRequest, ObjectScope, PersonId, SubjectScope,
@@ -53,6 +56,7 @@ use civic_core::{
 };
 use organelle_host::{CallVerdict, Host};
 use organelle_manifest::{MutationClass, Transport};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -60,7 +64,7 @@ use std::sync::Arc;
 /// tool operation. Deployment configuration, declared as data — the
 /// same species as a World Pack: the binding names a capability the
 /// organelle's manifest already requires; it invents no authority.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolBinding {
     /// Host organelle codon.
     pub codon: String,
@@ -100,7 +104,7 @@ pub struct ToolRequest {
 /// and therefore no host receipt — the denial is the caller's to
 /// receipt on the civic chain, exactly as stage-1 kernel denials are
 /// handled by the tenant chain that owns the request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DenyKind {
     /// No ToolBinding declares this (codon, op).
     UnknownTool,
@@ -126,7 +130,7 @@ pub enum DenyKind {
     HostFailed,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BindingDenial {
     pub kind: DenyKind,
     pub detail: String,
@@ -162,7 +166,7 @@ pub struct MintedGrant {
 
 /// A completed invocation: the organelle's output plus the receipt
 /// that proves it on the host's chain.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolOutcome {
     pub output: Value,
     pub host_receipt_id: String,

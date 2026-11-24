@@ -6,9 +6,9 @@ description = "Civic OS Phase 8: hosted multi-tenant deployment — the existing
 
 [dependencies]
 civic-core = { path = "../civic-core" }
+civic-organelle = { path = "../civic-organelle" }
 civic-store = { path = "../civic-store" }
+organelle-host = { workspace = true }
+organelle-manifest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-
-[dev-dependencies]
-organelle-manifest = { workspace = true }
