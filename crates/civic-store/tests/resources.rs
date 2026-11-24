@@ -590,15 +590,18 @@ fn concurrent_editors_cannot_overwrite() {
         .iter()
         .find(|o| !o.is_executed())
         .expect("a loser exists");
+    // The pipeline serialises whole commands, so the loser
+    // loads the commitment after the winner's transition has
+    // committed: the state check fires first and the refusal
+    // names the state the winner left. (A stale writer racing
+    // a *live* entity gets Conflict instead — Phase 2's
+    // `racing_writers_exactly_one_wins` shape.)
     match loser {
         ExecutionOutcome::Denied(DenyReason::InvalidState { detail, .. }) => {
             assert!(
                 detail.contains("is not Active"),
                 "the refusal names the winner's state: {detail}"
             )
-        }
-        ExecutionOutcome::Conflict(c) => {
-            assert_eq!((c.expected, c.actual), (1, 2));
         }
         other => panic!("loser must be refused by a typed outcome, got {other:?}"),
     }
