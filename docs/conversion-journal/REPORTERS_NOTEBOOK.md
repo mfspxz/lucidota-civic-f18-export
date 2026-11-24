@@ -1309,3 +1309,46 @@ owes the re-verdict claims (follow-up 7, staged as I
 write) and should be run by whoever finds the tree
 committed whole. Journal: followup-report-refresh.md;
 receipts f13-001…f13-004.
+
+## Follow-up — lock-time reduction: the snapshot leaves the lock (2026-11-24)
+
+Follow-up 8 priced two critical sections and this lane
+collected. The receipts export now snapshots the chain
+under the kernel lock and serialises after releasing
+it; principal resolution is startup state — `Host::
+start` already refused to exist over an unresolvable
+credential, so it keeps the principal it proved, and
+no request ever again reads a binding store inside
+the lock. The soundness fact is a grep: the store's
+only binding write is called from exactly one place
+in the workspace, the host's own startup provisioning.
+Nothing in the kernel changed; no verdict, ordering,
+or chain rule moved. Journal: followup-lock-time.md;
+receipts f12-001…f12-003.
+
+The re-measurement (same harness, same levels, same
+capped box): 13,857 requests, 0 errors, chain
+accounting exact at all ten pairs. At saturation the
+plateau moved ~143 → ~155–175 req/s, overall p50 at
+16 clients fell 64 → 35–47 ms, and the bad-credential
+p50 at 8 clients divided by 2.3. The export's own p50
+did *not* improve — at 4 clients it measured worse —
+and the journal says so with its confounds rather
+than letting the headline rows imply otherwise: the
+fix took the rendering off everyone *else's* path,
+never off the exporter's.
+
+Process note:
+The shared-index race, third documented cut, this
+time as beneficiary: follow-up 14's mesh commit
+`9793e5f` swept this lane's uncommitted host code and
+race test into HEAD byte-identical — their handlers
+need the new `resolve_principal` shape to compile —
+disclosed in their commit message and f14-001, and
+independently verified here before this entry was
+written. This lane's gates stand on the pre-sweep
+tree (168/168); its journal carries the full note,
+including why the tracked lib.rs sidecar was restored
+rather than committed (the signature was taken over
+worktree bytes that also held follow-up 11's skin
+wiring — an attestation no commit could back).

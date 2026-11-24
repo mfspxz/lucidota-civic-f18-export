@@ -36,14 +36,15 @@
 mod common;
 
 use civic_core::store::{
-    AssignmentStore, ConflictStore, OccurrenceStore, OpLogStore, PlaceStore, ReservationStore,
-    WorkOrderStore,
+    AssignmentStore, ConflictStore, OccurrenceStore, OpLogStore, PlaceStore, ReVerdictStore,
+    ReservationStore, WorkOrderStore,
 };
 use civic_core::{
-    verify_chain, AssignmentId, BindError, Command, ConflictState, ConflictWinner,
-    ContentDocumentId, ContentSection, DenyReason, EventId, ExecutionOutcome, ImportOutcome,
-    Kernel, MembershipId, NodeId, NodeIdentity, OrganizationId, PeerDeclaration, PersonId, PlaceId,
-    ProjectId, ReadOutcome, ReceiptEvent, RecordedVerdict, RejectionReason, Repository,
+    verify_chain, verify_chain_against_head, AssignmentId, BindError, Command, ConflictId,
+    ConflictState, ConflictWinner, ContentDocumentId, ContentSection, DenyReason, EffectiveVerdict,
+    EventId, ExecutionOutcome, ImportOutcome, Kernel, MembershipId, NodeId, NodeIdentity,
+    OccurrenceId, OrganizationId, PeerDeclaration, PersonId, PlaceId, ProjectId, ReVerdict,
+    ReVerdictError, ReadOutcome, ReceiptEvent, RecordedVerdict, RejectionReason, Repository,
     ReservationId, Revision, RoleDefinition, ScheduleId, SignedOp, SyncEntityKind, SyncState,
     TenantConfiguration, TenantId, WorkOrderId,
 };
@@ -1133,6 +1134,610 @@ fn partition_capacity_overclaim_surfaces_as_conflict() {
             ..
         }
     ));
+}
+
+/// The capacity scenario driven to the healed state: two
+/// nodes, one capacity-1 occurrence, one honourable claim on
+/// each side of a partition, both over-claims preserved as
+/// conflicts on heal. Shared by the re-verdict tests.
+struct CapacityPartition {
+    a: Node,
+    b: Node,
+    path_a: std::path::PathBuf,
+    occ: OccurrenceId,
+    conflict_a: ConflictId,
+    conflict_b: ConflictId,
+    bob_op: String,
+    carol_op: String,
+    sync_a: u64,
+}
+
+fn capacity_partition(test: &str) -> CapacityPartition {
+    let (mut a, path_a) = make_node(test, "node-a", 0xA1, vec![peer_decl("node-b", 0xB2)]);
+    let (mut b, _path_b) = make_node(test, "node-b", 0xB2, vec![peer_decl("node-a", 0xA1)]);
+    provision(&mut a);
+    provision(&mut b);
+    let base_a = cursor(&a.kernel);
+    let t = TENANT;
+    let tid = TenantId::new(t);
+    let alice = Some(principal(FOUNDER, Some(t)));
+    exec_ok(
+        &mut a.kernel,
+        t,
+        alice.clone(),
+        Command::AssignRole {
+            tenant: tid.clone(),
+            membership: MembershipId::new("m-carol"),
+            role: ATTENDEE.to_string(),
+            expected_revision: Revision(2),
+        },
+        "carol becomes attendee (replicates)",
+    );
+    exec_ok(
+        &mut a.kernel,
+        t,
+        alice.clone(),
+        Command::CreatePlace {
+            tenant: tid.clone(),
+            place: PlaceId::new("hall"),
+            name: "Hall".to_string(),
+        },
+        "create place",
+    );
+    exec_ok(
+        &mut a.kernel,
+        t,
+        alice.clone(),
+        Command::CreateEvent {
+            tenant: tid.clone(),
+            event: EventId::new("ev-1"),
+            title: "One Seat Social".to_string(),
+            place: Some(PlaceId::new("hall")),
+        },
+        "create event",
+    );
+    exec_ok(
+        &mut a.kernel,
+        t,
+        alice,
+        Command::DefineSchedule {
+            tenant: tid.clone(),
+            schedule: ScheduleId::new("sched-1"),
+            event: EventId::new("ev-1"),
+            first_start: NOW,
+            interval_days: 7,
+            occurrence_count: 1,
+            duration_seconds: 3600,
+            capacity: Some(1),
+        },
+        "define schedule (capacity 1)",
+    );
+    let scenery = transmit(&a, &mut b, base_a);
+    assert!(scenery.iter().all(|o| o.is_applied()));
+    let sync_a = cursor(&a.kernel);
+    let sync_b = cursor(&b.kernel);
+    let occ = a
+        .kernel
+        .store()
+        .occurrences_for_schedule(&tid, &ScheduleId::new("sched-1"))
+        .expect("occurrences")
+        .remove(0)
+        .id;
+    // PARTITION: one honourable claim per side.
+    exec_ok(
+        &mut a.kernel,
+        t,
+        Some(principal(WORKER, Some(t))),
+        Command::ReserveOccurrence {
+            tenant: tid.clone(),
+            reservation: ReservationId::new("res-bob"),
+            occurrence: occ.clone(),
+            person: PersonId::new(WORKER),
+        },
+        "bob claims at A",
+    );
+    exec_ok(
+        &mut b.kernel,
+        t,
+        Some(principal(VERIFIER, Some(t))),
+        Command::ReserveOccurrence {
+            tenant: tid.clone(),
+            reservation: ReservationId::new("res-carol"),
+            occurrence: occ.clone(),
+            person: PersonId::new(VERIFIER),
+        },
+        "carol claims at B",
+    );
+    let bob_op = a
+        .kernel
+        .export_ops(&tid, sync_a)
+        .expect("export A")
+        .into_iter()
+        .find(|op| matches!(op.envelope.command, Command::ReserveOccurrence { .. }))
+        .expect("bob's op is in A's op log")
+        .op_id();
+    let carol_op = b
+        .kernel
+        .export_ops(&tid, sync_b)
+        .expect("export B")
+        .into_iter()
+        .find(|op| matches!(op.envelope.command, Command::ReserveOccurrence { .. }))
+        .expect("carol's op is in B's op log")
+        .op_id();
+    // HEAL both ways: each over-claim surfaces as a conflict.
+    let outcomes = transmit(&b, &mut a, sync_b);
+    let conflict_a = match &outcomes[0] {
+        ImportOutcome::Conflicted { conflict, .. } => conflict.clone(),
+        other => panic!("expected Conflicted at A, got {other:?}"),
+    };
+    let outcomes_b = transmit(&a, &mut b, sync_a);
+    let conflict_b = match &outcomes_b[0] {
+        ImportOutcome::Conflicted { conflict, .. } => conflict.clone(),
+        other => panic!("expected Conflicted at B, got {other:?}"),
+    };
+    CapacityPartition {
+        a,
+        b,
+        path_a,
+        occ,
+        conflict_a,
+        conflict_b,
+        bob_op,
+        carol_op,
+        sync_a,
+    }
+}
+
+/// Settlement at A, composed from ordinary machinery (the
+/// Phase 10 shape): alice cancels bob's local hold, then
+/// resolves A's conflict for the remote claim. Returns the
+/// compensating command and its op id.
+fn resolve_at_a(p: &mut CapacityPartition) -> (String, Command) {
+    let t = TENANT;
+    let tid = TenantId::new(t);
+    exec_ok(
+        &mut p.a.kernel,
+        t,
+        Some(principal(FOUNDER, Some(t))),
+        Command::CancelReservation {
+            tenant: tid.clone(),
+            reservation: ReservationId::new("res-bob"),
+            expected_revision: Revision(1),
+        },
+        "alice frees the seat",
+    );
+    let resolved = p.a.kernel.execute(
+        &request(
+            t,
+            Some(principal(FOUNDER, Some(t))),
+            Command::ResolveConflict {
+                tenant: tid.clone(),
+                conflict: p.conflict_a.clone(),
+                winner: ConflictWinner::Remote,
+                expected_revision: Revision(1),
+            },
+        ),
+        NOW,
+    );
+    assert!(
+        resolved.is_executed(),
+        "resolution at A executes: {resolved:?}"
+    );
+    let cancel =
+        p.a.kernel
+            .export_ops(&tid, p.sync_a)
+            .expect("export A")
+            .into_iter()
+            .find(|op| matches!(op.envelope.command, Command::CancelReservation { .. }))
+            .expect("the cancel is in A's op log");
+    (cancel.op_id(), cancel.envelope.command)
+}
+
+#[test]
+fn merge_reverdicts_settle_the_capacity_overclaim() {
+    let mut p = capacity_partition("reverdict");
+    let t = TENANT;
+    let tid = TenantId::new(t);
+    let bob_op = p.bob_op.clone();
+    let carol_op = p.carol_op.clone();
+
+    // The healed chains, captured before any settlement: the
+    // expected heads the merge must never rewrite.
+    let head_a = p.a.kernel.chain_head().expect("head A");
+    let healed_a = p.a.kernel.receipts().expect("chain A");
+    let head_b = p.b.kernel.chain_head().expect("head B");
+    let healed_b = p.b.kernel.receipts().expect("chain B");
+    verify_chain_against_head(&healed_a, &head_a).expect("healed A verifies at capture");
+    verify_chain_against_head(&healed_b, &head_b).expect("healed B verifies at capture");
+
+    // No re-verdict against an open conflict: there is no
+    // settled disposition to record yet.
+    assert_eq!(
+        p.a.kernel.record_reverdict(
+            &tid,
+            &p.conflict_a,
+            &carol_op,
+            ReVerdict::Stands,
+            PersonId::new(FOUNDER),
+            NOW
+        ),
+        Err(ReVerdictError::ConflictStillOpen)
+    );
+
+    // SETTLE: at A the remote claim wins by composition
+    // (cancel, then resolve); at B the local claim stands.
+    let (cancel_op, cancel_cmd) = resolve_at_a(&mut p);
+    let resolved_b = p.b.kernel.execute(
+        &request(
+            t,
+            Some(principal(FOUNDER, Some(t))),
+            Command::ResolveConflict {
+                tenant: tid.clone(),
+                conflict: p.conflict_b.clone(),
+                winner: ConflictWinner::Local,
+                expected_revision: Revision(1),
+            },
+        ),
+        NOW,
+    );
+    assert!(
+        resolved_b.is_executed(),
+        "resolution at B executes: {resolved_b:?}"
+    );
+
+    // RECORD THE RE-VERDICTS — one per conflicted command,
+    // at each node: carol's claim stands; bob's claim is
+    // compensated by alice's cancel at A, superseded at B.
+    let stands_a =
+        p.a.kernel
+            .record_reverdict(
+                &tid,
+                &p.conflict_a,
+                &carol_op,
+                ReVerdict::Stands,
+                PersonId::new(FOUNDER),
+                NOW,
+            )
+            .expect("carol's claim stands at A");
+    assert_eq!(stands_a.verdict, ReVerdict::Stands);
+    assert_eq!(stands_a.subject_op_id, carol_op);
+    let comp_a =
+        p.a.kernel
+            .record_reverdict(
+                &tid,
+                &p.conflict_a,
+                &bob_op,
+                ReVerdict::CompensatedBy {
+                    command: cancel_cmd.clone(),
+                    by_op_id: cancel_op.clone(),
+                },
+                PersonId::new(FOUNDER),
+                NOW,
+            )
+            .expect("bob's claim is compensated at A");
+    assert_eq!(comp_a.subject_op_id, bob_op);
+    p.b.kernel
+        .record_reverdict(
+            &tid,
+            &p.conflict_b,
+            &carol_op,
+            ReVerdict::Stands,
+            PersonId::new(FOUNDER),
+            NOW,
+        )
+        .expect("carol's claim stands at B");
+    p.b.kernel
+        .record_reverdict(
+            &tid,
+            &p.conflict_b,
+            &bob_op,
+            ReVerdict::Superseded,
+            PersonId::new(FOUNDER),
+            NOW,
+        )
+        .expect("bob's claim is superseded at B");
+
+    // Exactly one standing claim in the merged accounting —
+    // and both nodes name the same winner.
+    assert_eq!(
+        p.a.kernel.effective_verdict(&carol_op).expect("effective"),
+        Some(EffectiveVerdict::Stands)
+    );
+    assert_eq!(
+        p.b.kernel.effective_verdict(&carol_op).expect("effective"),
+        Some(EffectiveVerdict::Stands)
+    );
+    assert_eq!(
+        p.a.kernel.effective_verdict(&bob_op).expect("effective"),
+        Some(EffectiveVerdict::CompensatedBy {
+            command: cancel_cmd.clone(),
+            by_op_id: cancel_op.clone(),
+        })
+    );
+    assert_eq!(
+        p.b.kernel.effective_verdict(&bob_op).expect("effective"),
+        Some(EffectiveVerdict::Superseded)
+    );
+    let standing = [&carol_op, &bob_op]
+        .iter()
+        .filter(|op| {
+            matches!(
+                p.a.kernel.effective_verdict(op).expect("effective"),
+                Some(EffectiveVerdict::Stands)
+            )
+        })
+        .count();
+    assert_eq!(
+        standing, 1,
+        "exactly one claim stands in the merged accounting"
+    );
+
+    // The registry's first verdicts are untouched history:
+    // both still say Conflicted — the re-verdicts are later
+    // words about the same operations, not edits.
+    assert!(matches!(
+        p.a.kernel
+            .store()
+            .get_applied(&carol_op)
+            .expect("registry read")
+            .expect("carol's op recorded")
+            .verdict,
+        RecordedVerdict::Conflicted(_)
+    ));
+    assert!(matches!(
+        p.b.kernel
+            .store()
+            .get_applied(&bob_op)
+            .expect("registry read")
+            .expect("bob's op recorded")
+            .verdict,
+        RecordedVerdict::Conflicted(_)
+    ));
+
+    // The seat itself: exactly one holder at both nodes, and
+    // it is carol.
+    for node in [&p.a, &p.b] {
+        let occ = node
+            .kernel
+            .store()
+            .get_occurrence(&tid, &p.occ)
+            .expect("read occurrence")
+            .expect("occurrence exists");
+        assert_eq!(occ.seats_taken, 1, "exactly one seat, held once");
+        let holders = node
+            .kernel
+            .store()
+            .reservations_for_occurrence(&tid, &p.occ)
+            .expect("reservations");
+        let held: Vec<_> = holders
+            .iter()
+            .filter(|r| r.state == civic_core::ReservationState::Held)
+            .collect();
+        assert_eq!(held.len(), 1, "exactly one live hold");
+        assert_eq!(held[0].id.as_str(), "res-carol");
+        // Bob's claim survives as a record at A — cancelled,
+        // not erased (the compensation the re-verdict names).
+        for r in &holders {
+            if r.id.as_str() == "res-bob" {
+                assert_eq!(r.state, civic_core::ReservationState::Cancelled);
+            }
+        }
+    }
+
+    // Chains: settlement and re-verdicts were APPENDED. Each
+    // healed chain is still a prefix of its grown chain and
+    // still verifies against the expected head captured at
+    // heal; each grown chain verifies whole.
+    for (kernel, healed, head) in [
+        (&p.a.kernel, &healed_a, &head_a),
+        (&p.b.kernel, &healed_b, &head_b),
+    ] {
+        let grown = kernel.receipts().expect("grown chain");
+        assert!(grown.len() > healed.len(), "the chain grew by appends only");
+        assert_eq!(
+            &grown[..healed.len()],
+            &healed[..],
+            "history is a prefix of the grown chain — nothing was rewritten"
+        );
+        verify_chain_against_head(&grown[..head.count as usize], head)
+            .expect("the healed prefix still verifies against its expected head");
+        verify_chain(&grown).expect("the grown chain verifies");
+    }
+    // The re-verdicts are on A's chain as receipts.
+    assert!(p
+        .a
+        .kernel
+        .receipts()
+        .expect("chain A")
+        .iter()
+        .any(|r| r.event == ReceiptEvent::ReVerdictRecorded && r.detail.contains(&bob_op)));
+
+    // Re-verdicts survive a restart over the append log,
+    // digest-identical (the Phase 10 restart discipline).
+    let digest_before = p.a.kernel.store().digest();
+    let path_a = p.path_a.clone();
+    drop(p);
+    let reopened = AppendLogStore::open(path_a.clone()).expect("reopen A log");
+    assert_eq!(
+        reopened.digest(),
+        digest_before,
+        "re-verdicts replay digest-identical"
+    );
+    let rv = reopened
+        .get_reverdict(&bob_op)
+        .expect("read re-verdict")
+        .expect("bob's re-verdict survived the restart");
+    assert!(matches!(rv.verdict, ReVerdict::CompensatedBy { .. }));
+    let _ = std::fs::remove_file(&path_a);
+}
+
+#[test]
+fn reverdict_validation_refuses_unsettled_and_phantom_settlements() {
+    let mut p = capacity_partition("reverdict-validation");
+    let t = TENANT;
+    let tid = TenantId::new(t);
+    let founder = PersonId::new(FOUNDER);
+
+    // An unknown conflict settles nothing.
+    assert_eq!(
+        p.a.kernel.record_reverdict(
+            &tid,
+            &ConflictId::new("no-such-conflict"),
+            &p.carol_op,
+            ReVerdict::Stands,
+            founder.clone(),
+            NOW
+        ),
+        Err(ReVerdictError::UnknownConflict)
+    );
+    // An open conflict has no settled disposition.
+    assert_eq!(
+        p.a.kernel.record_reverdict(
+            &tid,
+            &p.conflict_a,
+            &p.carol_op,
+            ReVerdict::Stands,
+            founder.clone(),
+            NOW
+        ),
+        Err(ReVerdictError::ConflictStillOpen)
+    );
+
+    let (cancel_op, cancel_cmd) = resolve_at_a(&mut p);
+
+    // A subject that is not a party: the scenery CreatePlace
+    // op disputes a Place, not the conflict's occurrence.
+    let place_op =
+        p.a.kernel
+            .export_ops(&tid, 0)
+            .expect("export A")
+            .into_iter()
+            .find(|op| matches!(op.envelope.command, Command::CreatePlace { .. }))
+            .expect("the place op is in A's op log")
+            .op_id();
+    assert_eq!(
+        p.a.kernel.record_reverdict(
+            &tid,
+            &p.conflict_a,
+            &place_op,
+            ReVerdict::Stands,
+            founder.clone(),
+            NOW
+        ),
+        Err(ReVerdictError::SubjectNotParty)
+    );
+    // Superseded is the remote party's disposition, not the
+    // local claim's.
+    assert_eq!(
+        p.a.kernel.record_reverdict(
+            &tid,
+            &p.conflict_a,
+            &p.bob_op,
+            ReVerdict::Superseded,
+            founder.clone(),
+            NOW
+        ),
+        Err(ReVerdictError::SubjectNotParty)
+    );
+    // CompensatedBy is not the remote party's disposition:
+    // carol's claim never executed at A before resolution,
+    // so there is no local execution of hers to compensate.
+    assert_eq!(
+        p.a.kernel.record_reverdict(
+            &tid,
+            &p.conflict_a,
+            &p.carol_op,
+            ReVerdict::CompensatedBy {
+                command: cancel_cmd.clone(),
+                by_op_id: cancel_op.clone(),
+            },
+            founder.clone(),
+            NOW
+        ),
+        Err(ReVerdictError::SubjectNotParty)
+    );
+    // A phantom compensator: an op id this node never
+    // recorded an operation at.
+    assert_eq!(
+        p.a.kernel.record_reverdict(
+            &tid,
+            &p.conflict_a,
+            &p.bob_op,
+            ReVerdict::CompensatedBy {
+                command: cancel_cmd.clone(),
+                by_op_id: "node-a#999999".to_string(),
+            },
+            founder.clone(),
+            NOW
+        ),
+        Err(ReVerdictError::UnknownCompensatingOp)
+    );
+    // A real op id naming the wrong command: bob's own
+    // reserve op executed a ReserveOccurrence, not the
+    // cancel the re-verdict names.
+    assert_eq!(
+        p.a.kernel.record_reverdict(
+            &tid,
+            &p.conflict_a,
+            &p.bob_op,
+            ReVerdict::CompensatedBy {
+                command: cancel_cmd.clone(),
+                by_op_id: p.bob_op.clone(),
+            },
+            founder.clone(),
+            NOW
+        ),
+        Err(ReVerdictError::CompensatorMismatch)
+    );
+
+    // The honest record lands — and a later settlement may
+    // revise it (the record is revisioned; the effective
+    // verdict follows the latest revision).
+    let first =
+        p.a.kernel
+            .record_reverdict(
+                &tid,
+                &p.conflict_a,
+                &p.bob_op,
+                ReVerdict::CompensatedBy {
+                    command: cancel_cmd.clone(),
+                    by_op_id: cancel_op.clone(),
+                },
+                founder.clone(),
+                NOW,
+            )
+            .expect("the honest re-verdict records");
+    assert_eq!(first.revision, Revision(1));
+    let revised =
+        p.a.kernel
+            .record_reverdict(
+                &tid,
+                &p.conflict_a,
+                &p.bob_op,
+                ReVerdict::CompensatedBy {
+                    command: cancel_cmd.clone(),
+                    by_op_id: cancel_op.clone(),
+                },
+                founder,
+                NOW,
+            )
+            .expect("a re-verdict may be revised by a later settlement");
+    assert_eq!(revised.revision, Revision(2));
+    assert_eq!(
+        p.a.kernel
+            .reverdict_for(&p.bob_op)
+            .expect("read re-verdict")
+            .expect("recorded")
+            .revision,
+        Revision(2)
+    );
+    // Nothing was ever decided about an unknown operation.
+    assert_eq!(
+        p.a.kernel
+            .effective_verdict("node-b#424242")
+            .expect("effective"),
+        None
+    );
 }
 
 #[test]
