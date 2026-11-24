@@ -12,6 +12,11 @@ PHASE 3 EVIDENCE block. **Phase 5 update (2026-11-24): ST-04 is
 now PROVEN** — see its PHASE 5 EVIDENCE block. **Phase 6 update
 (2026-11-24): ST-05 is now PROVEN** — see its PHASE 6 EVIDENCE
 block. ST-08 remains UNKNOWN (later phases).
+**Phase 8 update (2026-11-24): ST-01, ST-02, ST-09 each gained
+a PHASE 8 EVIDENCE block** — the invariants, already PROVEN at
+kernel level, are now also proven at the hosted deployment
+boundary (crates/civic-host). No state changed: what changed
+is the surface the proof covers.
 Source-side fixes (where the reference app already repaired
 itself) are noted as such and do not change the target state.
 
@@ -57,6 +62,24 @@ the store digest is byte-identical after every attempt. Receipt
 p1-010. The header note above ("every entry is UNKNOWN") is
 superseded for this entry by this state.
 
+PHASE 8 EVIDENCE (2026-11-24): the invariant now holds at the
+hosted deployment boundary too (crates/civic-host/tests/
+hosted.rs). `unknown_tenant_selector_is_kernel_denied_and_
+store_unchanged`: a well-formed command with a valid
+credential, addressed to /t/ghost-town/commands, is denied by
+the KERNEL's stage 1 as Deny(UnknownTenant) and the store
+digest is byte-identical afterward. `missing_and_ambiguous_
+selectors_never_construct_a_command`: no selector anywhere
+renders Deny(MissingTenant) and disagreeing selectors render
+Deny(AmbiguousTenant), both produced by the host BEFORE any
+Request exists (no well-formed request can be constructed
+without a tenant), with the store byte-identical and zero
+receipts appended. There is no default tenant constant in
+civic-host: the Host route table has no fallback row, and an
+unmapped Host is an absent selector, not a guess. Receipt
+p8-002. State unchanged: PROVEN (kernel level, Phase 1) —
+this block extends the same invariant to the wire.
+
 STATE: PROVEN
 
 ---
@@ -101,6 +124,25 @@ commits: false} with BindError::RevisionsNotChecked. Proven at
 the bind/advertisement surface — the only storage surface Phase 1
 has; no code path widens authority when configuration is absent.
 Receipt p1-011.
+
+PHASE 8 EVIDENCE (2026-11-24): the deployment boundary now
+has the same shape as the bind surface. `host_without_auth_
+material_refuses_to_start` (crates/civic-host/tests/
+hosted.rs): a HostConfig with zero credentials fails
+Host::start with HostError::NoAuthMaterial; a credential
+naming an unprovisioned binding fails with
+DanglingCredential; duplicate tokens fail with
+DuplicateCredential; a config file without a credentials
+field does not parse, so the binary exits before binding a
+socket. There is no degraded mode to fall into: missing
+configuration does not select a wider mode, it prevents the
+deployment from existing. `unauthenticated_requests_accept_
+zero_mutations` proves the running side: no header and a
+garbage token both reach the kernel as NO principal and are
+denied Unauthenticated, receipted, with no entity created.
+Receipt p8-002. State unchanged: PROVEN (kernel bind level,
+Phase 1) — this block extends the same invariant to
+deployment configuration.
 
 STATE: PROVEN
 
@@ -563,5 +605,24 @@ guest_organizer_entry: true} still denies unauthenticated
 mutation with Deny(Unauthenticated), and a grant-store audit
 shows only deployment-bootstrap and tenant-bootstrap issuers —
 configuration issued nothing. Receipt p1-014.
+
+PHASE 8 EVIDENCE (2026-11-24): at the hosted boundary, a
+principal exists only as the resolution of a credential
+through an IdentityBinding on record (civic-host's §5
+adapter): the credential names the binding, the binding —
+never configuration — names the person, and resolution binds
+the principal to the binding's home tenant. HostConfig has
+no field that could mint a principal: its bindings are
+provisioned as store records at startup and its credentials
+must name bindings that exist, or startup refuses
+(HostError::DanglingCredential). `cross_tenant_forgery_and_
+id_substitution_denied_over_http` shows the consequence over
+the wire: a resolved principal presented under another
+tenant's selector is denied PrincipalBoundElsewhere by the
+kernel's stage 2 — being authenticated somewhere confers
+nothing anywhere else, and no settings value was involved at
+any point. Receipt p8-003. State unchanged: PROVEN (kernel
+level, Phase 1) — this block extends the same invariant to
+hosted authentication.
 
 STATE: PROVEN

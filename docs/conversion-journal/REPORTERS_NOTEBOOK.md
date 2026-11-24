@@ -457,3 +457,55 @@ The earlier two were fixture collisions; this one was
 structural. The common thread is worth naming: the
 failures are all in *joins* — places where new code meets
 existing shape — never in the new code standing alone.
+
+## Phase 8 — hosted multi-tenant deployment (2026-11-24)
+
+Interesting:
+IdentityBinding sat in the store for seven phases with no
+producer and no consumer. Phase 1 wrote the type and the
+tenant-fenced store trait against §5's shape, no command
+ever created a binding, nothing ever resolved one — and
+when the hosted adapter finally arrived, it fit both
+without a single core change. The seam held for eight
+phases. That is the strongest organelle-leverage evidence
+so far, and it was free: the deployment boundary cost 740
+new lines and zero core lines.
+
+Interesting:
+008's dry observation — stage-1 denials cannot be
+receipted, there is no chain for them to join — becomes
+visible at the boundary. A missing-tenant HTTP request
+dies before a Request exists, so the host renders the
+kernel's verdict TYPE for a command that was never born.
+The type is the contract; which side of the socket renders
+it depends on where the request died.
+
+Security:
+F-01's fix was not to abandon host-based tenant selection.
+The source's bug was never the table — it was the fallback
+row under it. An unmapped host here is an absent selector,
+and absent selectors deny. Same shape, one row removed,
+opposite failure direction. Worth remembering when a
+"never do X" reading tempts: the invariant is "absence
+never resolves", not "host routing is bad".
+
+Security:
+Configuration fail-closed turned out to have two textures
+with the same shape. Kernel::bind refuses a store that
+cannot fence (a capability advertisement it cannot back).
+Host::start refuses a config that cannot authenticate (a
+credential it cannot resolve). Neither check lives inside
+a handler; both are refusals to exist in the wider mode.
+§23's "never convert infrastructure failure into
+authorization" enforced at two different boundaries by the
+same move: don't start.
+
+Bad result:
+The host serialises every request through one
+Mutex<Kernel>. It is the Phases 2–7 single-kernel boundary
+wearing a network cable, and throughput is UNKNOWN —
+unmeasured, unclaimed. The slice-over-HTTP proof shows the
+boundary is faithful; it says nothing about whether it is
+fast. Phase 10 owns the multi-kernel question, and this
+phase's journal names it rather than letting the socket
+imply otherwise.
