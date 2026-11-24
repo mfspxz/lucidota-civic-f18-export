@@ -13,15 +13,16 @@
 //! ordinary not-found without leaking cross-tenant content.
 
 use crate::capability::{CapabilityGrant, Membership, Role};
+use crate::content::{ContentDocument, ContentRevision};
 use crate::domain::{Assignment, Dependency, Milestone, Organization, Project, WorkOrder};
 use crate::events::{Event, Place, Reservation, Schedule, ScheduleOccurrence};
 use crate::forms::{FileAccessGrant, FileReference, FormDefinition, FormRevision, Submission};
 use crate::id::{
-    AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
-    FormRevisionId, InventoryObservationId, MembershipId, MessageId, MilestoneId,
-    NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId, PersonId, PlaceId,
-    ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId,
-    Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
+    AssignmentId, ContentDocumentId, ContentRevisionId, DependencyId, EventId, FileGrantId,
+    FileReferenceId, FormDefinitionId, FormRevisionId, InventoryObservationId, MembershipId,
+    MessageId, MilestoneId, NotificationPreferenceId, OccurrenceId, OrganizationId, OutboxEntryId,
+    PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId, ResourceId, ResourceNeedId,
+    ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId, WorkOrderId,
 };
 use crate::identity::{IdentityBinding, Person};
 use crate::messaging::{Message, NotificationChannel, NotificationPreference, OutboxEntry};
@@ -618,6 +619,57 @@ pub trait OutboxStore {
     ) -> Result<(), StoreError>;
 }
 
+pub trait ContentDocumentStore {
+    fn get_document(
+        &self,
+        tenant: &TenantId,
+        id: &ContentDocumentId,
+    ) -> Result<Option<ContentDocument>, StoreError>;
+    fn locate_document(&self, id: &ContentDocumentId) -> Result<Option<TenantId>, StoreError>;
+    /// Every document in this tenant of one kind, in no
+    /// promised order. A read for projections and tests — note
+    /// it takes tenant context and is a *store* surface: which
+    /// bodies a principal may read is enforced by the kernel's
+    /// read questions (published pointer / draft privacy), not
+    /// by this trait. A projection building a public index
+    /// reads the documents, then asks the kernel's published
+    /// question per document — metadata here, bodies there.
+    fn documents_of_kind(
+        &self,
+        tenant: &TenantId,
+        kind: &str,
+    ) -> Result<Vec<ContentDocument>, StoreError>;
+    fn commit_document(
+        &mut self,
+        expected: Option<Revision>,
+        document: ContentDocument,
+    ) -> Result<(), StoreError>;
+    /// One minted content revision by its derived id.
+    fn get_content_revision(
+        &self,
+        tenant: &TenantId,
+        id: &ContentRevisionId,
+    ) -> Result<Option<ContentRevision>, StoreError>;
+    /// Every content revision of one document, in no promised
+    /// order (each carries its `content_revision` number). A
+    /// read for projections and tests: old revisions stay
+    /// readable because the publish pointer may name any of
+    /// them, including an old one republished as a rollback.
+    fn revisions_for_document(
+        &self,
+        tenant: &TenantId,
+        document: &ContentDocumentId,
+    ) -> Result<Vec<ContentRevision>, StoreError>;
+    /// ContentRevisions are immutable: this commit is
+    /// create-only (the kernel passes `None`; a second commit
+    /// over the same derived id is AlreadyExists).
+    fn commit_content_revision(
+        &mut self,
+        expected: Option<Revision>,
+        revision: ContentRevision,
+    ) -> Result<(), StoreError>;
+}
+
 pub trait ReceiptStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError>;
     fn append_receipt(&mut self, receipt: Receipt) -> Result<(), StoreError>;
@@ -656,6 +708,7 @@ pub trait Repository:
     + MessageStore
     + NotificationPreferenceStore
     + OutboxStore
+    + ContentDocumentStore
     + ReceiptStore
 {
 }
