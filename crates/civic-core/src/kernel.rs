@@ -141,9 +141,9 @@ impl<S: Repository> Kernel<S> {
             Ok(Some(_)) => {}
             Ok(None) => return Err(ReadDeny::Denied(DenyReason::UnknownTenant)),
             Err(e) => {
-                return Err(ReadDeny::Unknown(UnknownReason::StoreUnavailable(
-                    format!("{e:?}"),
-                )))
+                return Err(ReadDeny::Unknown(UnknownReason::StoreUnavailable(format!(
+                    "{e:?}"
+                ))))
             }
         }
         let principal = match principal {
@@ -2494,9 +2494,9 @@ impl<S: Repository> Kernel<S> {
                 {
                     Ok(Some(r)) => r,
                     Ok(None) => {
-                        return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(
-                            format!("form {form} revision {pinned} missing"),
-                        ))
+                        return ExecutionOutcome::Unknown(UnknownReason::StoreUnavailable(format!(
+                            "form {form} revision {pinned} missing"
+                        )))
                     }
                     Err(e) => return self.unknown_store(e),
                 };

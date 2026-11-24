@@ -16,15 +16,13 @@
 use civic_core::capability::{CapabilityGrant, Membership, Role};
 use civic_core::domain::{Assignment, Dependency, Milestone, Organization, Project, WorkOrder};
 use civic_core::events::{Event, Place, Reservation, Schedule, ScheduleOccurrence};
-use civic_core::forms::{
-    FileAccessGrant, FileReference, FormDefinition, FormRevision, Submission,
-};
+use civic_core::forms::{FileAccessGrant, FileReference, FormDefinition, FormRevision, Submission};
 use civic_core::id::{
     AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
     FormRevisionId, InventoryObservationId, MembershipId, MilestoneId, OccurrenceId,
-    OrganizationId, PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId,
-    ResourceId, ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId,
-    TenantId, WorkOrderId,
+    OrganizationId, PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId, ResourceId,
+    ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId,
+    WorkOrderId,
 };
 use civic_core::identity::{IdentityBinding, Person};
 use civic_core::receipt::Receipt;
@@ -1032,10 +1030,7 @@ impl FileReferenceStore for MemoryStore {
     ) -> Result<Option<FileReference>, StoreError> {
         Ok(self.file_references.get(&key(tenant, id.as_str())).cloned())
     }
-    fn locate_file_reference(
-        &self,
-        id: &FileReferenceId,
-    ) -> Result<Option<TenantId>, StoreError> {
+    fn locate_file_reference(&self, id: &FileReferenceId) -> Result<Option<TenantId>, StoreError> {
         Ok(self
             .file_references
             .values()
@@ -2023,10 +2018,7 @@ impl FileReferenceStore for AppendLogStore {
     ) -> Result<Option<FileReference>, StoreError> {
         self.inner.get_file_reference(tenant, id)
     }
-    fn locate_file_reference(
-        &self,
-        id: &FileReferenceId,
-    ) -> Result<Option<TenantId>, StoreError> {
+    fn locate_file_reference(&self, id: &FileReferenceId) -> Result<Option<TenantId>, StoreError> {
         self.inner.locate_file_reference(id)
     }
     fn commit_file_reference(
@@ -2038,7 +2030,8 @@ impl FileReferenceStore for AppendLogStore {
             self,
             "put_file_reference",
             reference,
-            self.inner.commit_file_reference(expected, reference.clone())
+            self.inner
+                .commit_file_reference(expected, reference.clone())
         )
     }
 }

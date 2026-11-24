@@ -937,9 +937,7 @@ impl Command {
                 non_empty("file id", file.as_str())?;
                 non_empty("grantee id", grantee.as_str())?;
             }
-            Command::RevokeFileAccess {
-                tenant, grant, ..
-            } => {
+            Command::RevokeFileAccess { tenant, grant, .. } => {
                 non_empty("tenant id", tenant.as_str())?;
                 non_empty("grant id", grant.as_str())?;
             }

@@ -15,15 +15,13 @@
 use crate::capability::{CapabilityGrant, Membership, Role};
 use crate::domain::{Assignment, Dependency, Milestone, Organization, Project, WorkOrder};
 use crate::events::{Event, Place, Reservation, Schedule, ScheduleOccurrence};
-use crate::forms::{
-    FileAccessGrant, FileReference, FormDefinition, FormRevision, Submission,
-};
+use crate::forms::{FileAccessGrant, FileReference, FormDefinition, FormRevision, Submission};
 use crate::id::{
     AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
     FormRevisionId, InventoryObservationId, MembershipId, MilestoneId, OccurrenceId,
-    OrganizationId, PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId,
-    ResourceId, ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId,
-    TenantId, WorkOrderId,
+    OrganizationId, PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId, ResourceId,
+    ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId, TenantId,
+    WorkOrderId,
 };
 use crate::identity::{IdentityBinding, Person};
 use crate::receipt::Receipt;
@@ -498,10 +496,7 @@ pub trait FileReferenceStore {
         tenant: &TenantId,
         id: &FileReferenceId,
     ) -> Result<Option<FileReference>, StoreError>;
-    fn locate_file_reference(
-        &self,
-        id: &FileReferenceId,
-    ) -> Result<Option<TenantId>, StoreError>;
+    fn locate_file_reference(&self, id: &FileReferenceId) -> Result<Option<TenantId>, StoreError>;
     fn commit_file_reference(
         &mut self,
         expected: Option<Revision>,
