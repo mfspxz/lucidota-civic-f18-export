@@ -51,7 +51,7 @@ use crate::messaging::{
     SuppressionDecision, SuppressionReason,
 };
 use crate::policy::PolicyOutcome;
-use crate::receipt::{Receipt, ReceiptDraft, ReceiptEvent};
+use crate::receipt::{ChainHead, Receipt, ReceiptDraft, ReceiptEvent};
 use crate::resources::{
     CommitmentState, InventoryObservation, Resource, ResourceCommitment, ResourceNeed,
     ResourceOffer,
@@ -246,6 +246,19 @@ impl<S: Repository> Kernel<S> {
 
     pub fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
         self.store.receipts()
+    }
+
+    /// The chain's current head: its length and last receipt id,
+    /// as an expectation a caller can record now and later check
+    /// an export against with `receipt::verify_chain_against_head`
+    /// (the HR-2a fix — internal consistency alone cannot detect
+    /// a tail-truncated export). The value is only as independent
+    /// as where the caller keeps it: recorded in a journal, a
+    /// peer's memory, or another tenant's receipt, it convicts a
+    /// shortened export; recomputed from the export itself, it
+    /// proves nothing. A read: appends nothing.
+    pub fn chain_head(&self) -> Result<ChainHead, StoreError> {
+        Ok(ChainHead::of(&self.store.receipts()?))
     }
 
     /// Export one tenant's receipts, in chain order. The chain is

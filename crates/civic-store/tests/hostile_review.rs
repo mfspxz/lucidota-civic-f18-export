@@ -4,20 +4,23 @@
 //! it tries to break. Results are recorded in
 //! `docs/conversion-journal/phase-12-review.md`; a BROKEN
 //! result here is a finding, not a test failure to be
-//! quietly fixed — the one broken invariant found by this
-//! review (tail truncation of a receipt export) is asserted
-//! as the behaviour it currently is, so the finding has a
-//! witness that will notice if the behaviour ever changes
-//! in either direction.
+//! quietly fixed. The one broken invariant this review found
+//! (HR-2a, tail truncation of a receipt export) was recorded
+//! as a finding with its then-current behaviour asserted as
+//! a witness; the follow-up fix (expected-head verification,
+//! journal `hr2a-fix.md`, receipt `fix-001`) changed the
+//! behaviour deliberately, and the witness below now asserts
+//! the fixed behaviour — a shortened export FAILS against an
+//! independently supplied head.
 
 mod common;
 
 use civic_core::mesh::{ImportOutcome, NodeId, NodeIdentity, PeerDeclaration, RejectionReason};
 use civic_core::store::ProjectStore;
 use civic_core::{
-    verify_chain, verify_chain_jsonl, verify_tenant_export, Command, DenyReason, ExecutionOutcome,
-    Kernel, MembershipId, OrganizationId, PersonId, ProjectId, Receipt, Request, Revision,
-    TenantId,
+    verify_chain, verify_chain_against_head, verify_chain_jsonl, verify_chain_jsonl_against_head,
+    verify_tenant_export, ChainHead, Command, DenyReason, ExecutionOutcome, Kernel, MembershipId,
+    OrganizationId, PersonId, ProjectId, Receipt, Request, Revision, TenantId,
 };
 use civic_store::MemoryStore;
 use common::{
@@ -270,9 +273,11 @@ fn tenant_selector_forgery_variants_all_fail() {
 /// Reorder, remove-from-the-middle, and tamper with content:
 /// all must fail verification. Splice another tenant's
 /// receipt into a tenant export: must fail. Tail truncation:
-/// see the finding asserted at the end.
+/// undetectable by internal consistency alone (the Phase 12
+/// finding HR-2a) and detectable against an independently
+/// supplied expected head — both halves asserted below.
 #[test]
-fn receipt_chain_attacks_fail_verification_except_tail_truncation() {
+fn receipt_chain_attacks_fail_verification_including_tail_truncation() {
     let spec = neutral();
     let mut kernel =
         Kernel::bind(MemoryStore::new(), vec![operator_grant(&spec)]).expect("kernel binds");
@@ -316,26 +321,83 @@ fn receipt_chain_attacks_fail_verification_except_tail_truncation() {
         "tampered receipt must fail its content id"
     );
 
-    // FINDING HR-2a (BROKEN, recorded in phase-12-review.md):
-    // tail truncation passes. verify_chain checks internal
-    // consistency from GENESIS; a chain with its last k
-    // receipts cut off is internally consistent, so the
-    // verifier returns Ok with a smaller count. Detection
-    // requires comparing the count/head against an
-    // independent source (the kernel's own chain, a peer's
-    // head) — the verifier alone cannot know receipts are
-    // missing from the end. Asserted as-is so the witness
-    // notices any change.
+    // FINDING HR-2a — RESOLVED (journal hr2a-fix.md, receipt
+    // fix-001). Phase 12 recorded: tail truncation passes
+    // verify_chain, which checks internal consistency from
+    // GENESIS; a chain with its last k receipts cut off is
+    // internally consistent, so the verifier returned Ok with
+    // a smaller count. That half is still true — consistency
+    // is not completeness — and stays asserted, because the
+    // fix does not pretend otherwise. The fix is the
+    // comparison the finding named: an expected head (count +
+    // last content id) supplied independently of the export —
+    // here from the kernel's own chain, via Kernel::chain_head.
+    // Against it, the shortened export FAILS, as does an
+    // empty export, an extended one, and one whose head was
+    // swapped; the honest export passes.
+    let expected = kernel.chain_head().expect("chain head");
+    assert_eq!(
+        expected,
+        ChainHead::of(&chain),
+        "kernel head is the chain's"
+    );
+    assert_eq!(
+        verify_chain_against_head(&chain, &expected),
+        Ok(chain.len() as u64),
+        "the honest chain verifies against its head"
+    );
+    assert_eq!(
+        verify_chain_jsonl_against_head(&jsonl(&chain), &expected),
+        Ok(chain.len() as u64),
+        "the honest export verifies against its head"
+    );
+
     let truncated = &chain[..chain.len() - 3];
     assert_eq!(
         verify_chain(truncated),
         Ok(truncated.len() as u64),
-        "tail truncation currently passes verification (finding HR-2a)"
+        "internal consistency alone still cannot see a cut tail (HR-2a, first half)"
+    );
+    assert!(
+        verify_chain_against_head(truncated, &expected).is_err(),
+        "tail truncation must fail against the expected head (HR-2a, fixed)"
+    );
+    assert!(
+        verify_chain_jsonl_against_head(&jsonl(truncated), &expected).is_err(),
+        "tail truncation of the serialised export must fail against the expected head"
     );
     assert_eq!(
         verify_chain(&[]),
         Ok(0),
-        "an empty input also verifies (same finding)"
+        "an empty input is internally consistent (same finding)"
+    );
+    assert!(
+        verify_chain_against_head(&[], &expected).is_err(),
+        "an empty export must fail against a non-empty expected head"
+    );
+    assert_eq!(
+        verify_chain_against_head(&[], &ChainHead::empty()),
+        Ok(0),
+        "an empty chain verifies against the empty head"
+    );
+
+    // An expectation naming the right count but a foreign head
+    // fails; an incoherent expectation is an error, not a pass.
+    let foreign_head = ChainHead {
+        count: expected.count,
+        head: Some(chain[0].id.clone()),
+    };
+    assert!(
+        verify_chain_against_head(&chain, &foreign_head).is_err(),
+        "a head naming the wrong last receipt must fail"
+    );
+    let incoherent = ChainHead {
+        count: 0,
+        head: Some(chain[0].id.clone()),
+    };
+    assert!(
+        verify_chain_against_head(&chain, &incoherent).is_err(),
+        "an incoherent expected head must fail, never pass"
     );
 }
 

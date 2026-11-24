@@ -5,7 +5,12 @@
 //! already prove (005 §11): `id` = sha256 over the canonical JSON
 //! of every other field; `prev` links to the previous receipt id,
 //! `"GENESIS"` at the head. `verify_chain` recomputes the whole
-//! chain; tampering fails. Receipts that cross a trust boundary
+//! chain; tampering fails. Internal consistency alone cannot
+//! detect a *tail truncation* — a shortened chain is consistent
+//! — so completeness is verified separately, against an
+//! independently supplied `ChainHead` (`verify_chain_against_head`):
+//! the count and last content id a caller recorded from a source
+//! other than the export being checked. Receipts that cross a trust boundary
 //! (mesh, Phase 10) get wrapped in the `lucidota-receipt/1`
 //! envelope at the boundary — this chain is the one receipt model,
 //! not a second one.
@@ -324,6 +329,10 @@ pub fn verify_chain(receipts: &[Receipt]) -> Result<u64, String> {
 /// prev break, or content-id mismatch fails the whole input:
 /// integrity is a property of the chain, not of a sample.
 pub fn verify_chain_jsonl(input: &str) -> Result<u64, String> {
+    verify_chain(&parse_chain_jsonl(input)?)
+}
+
+fn parse_chain_jsonl(input: &str) -> Result<Vec<Receipt>, String> {
     let mut receipts = Vec::new();
     for (n, line) in input.lines().enumerate() {
         if line.trim().is_empty() {
@@ -333,7 +342,101 @@ pub fn verify_chain_jsonl(input: &str) -> Result<u64, String> {
             .map_err(|e| format!("line {}: not a receipt: {e}", n + 1))?;
         receipts.push(receipt);
     }
-    verify_chain(&receipts)
+    Ok(receipts)
+}
+
+/// An independently supplied expectation of where a chain ends:
+/// how many receipts it holds, and the content id of its last
+/// receipt. This is the HR-2a fix. `verify_chain` proves a chain
+/// is internally consistent from GENESIS; it cannot prove the
+/// chain is *complete*, because a tail-truncated chain is
+/// consistent too. Completeness is a comparison, so the expected
+/// end must come from a source independent of the artefact being
+/// verified — the kernel's own chain (`Kernel::chain_head`), a
+/// mesh peer's recorded head, a digest written down earlier.
+/// An expectation derived from the export itself proves nothing
+/// and is a caller error this type cannot detect; the discipline
+/// is in where the value comes from, and the doc-comments at the
+/// call sites are the contract.
+///
+/// `head` is `None` iff `count == 0`: the empty chain's head is
+/// the `"GENESIS"` link itself, which has no content id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainHead {
+    /// Number of receipts the chain must hold.
+    pub count: u64,
+    /// Content id of the receipt at position `count - 1`.
+    pub head: Option<String>,
+}
+
+impl ChainHead {
+    /// The expectation for a chain known in full: its length and
+    /// its last receipt's content id.
+    pub fn of(chain: &[Receipt]) -> ChainHead {
+        ChainHead {
+            count: chain.len() as u64,
+            head: chain.last().map(|r| r.id.clone()),
+        }
+    }
+
+    /// The expectation for an empty chain.
+    pub fn empty() -> ChainHead {
+        ChainHead {
+            count: 0,
+            head: None,
+        }
+    }
+}
+
+/// Verify a chain's integrity *and* its completeness against an
+/// independently supplied expected head. Internal verification
+/// runs first (`verify_chain`); then the chain's length must
+/// equal `expected.count` and its last receipt's content id must
+/// equal `expected.head`. A tail-truncated chain — the HR-2a
+/// finding — fails here even though it passes `verify_chain`:
+/// its count and head name an earlier position than the
+/// expectation. An extended chain fails the same way. An
+/// incoherent expectation (a head id with count 0, or a count
+/// with no head id) is itself an error, never a pass.
+pub fn verify_chain_against_head(
+    receipts: &[Receipt],
+    expected: &ChainHead,
+) -> Result<u64, String> {
+    if (expected.count == 0) != expected.head.is_none() {
+        return Err(format!(
+            "expected head is incoherent: count {} with head {:?}",
+            expected.count, expected.head
+        ));
+    }
+    let n = verify_chain(receipts)?;
+    if n != expected.count {
+        return Err(format!(
+            "chain holds {n} receipts but the expected head names {}: \
+             the chain is truncated or extended",
+            expected.count
+        ));
+    }
+    match (&expected.head, receipts.last()) {
+        (None, None) => Ok(n),
+        (Some(want), Some(last)) if last.id == *want => Ok(n),
+        (Some(want), Some(last)) => Err(format!(
+            "chain head {} does not match the expected head {want}",
+            last.id
+        )),
+        // The count check above already excludes these; the arms
+        // exist so the match is exhaustive without a wildcard.
+        (Some(_), None) => Err("chain is empty but the expected head names a receipt".to_string()),
+        (None, Some(_)) => {
+            Err("chain is non-empty but the expected head is the empty chain".to_string())
+        }
+    }
+}
+
+/// The expected-head verification over serialised receipts —
+/// the form an auditor runs against an exported chain file,
+/// with the expected head obtained out of band.
+pub fn verify_chain_jsonl_against_head(input: &str, expected: &ChainHead) -> Result<u64, String> {
+    verify_chain_against_head(&parse_chain_jsonl(input)?, expected)
 }
 
 /// Verify a per-tenant export against the full chain it was drawn

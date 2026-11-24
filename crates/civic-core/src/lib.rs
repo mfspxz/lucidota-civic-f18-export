@@ -71,7 +71,8 @@ pub use messaging::{
 };
 pub use policy::TenantPolicy;
 pub use receipt::{
-    verify_chain, verify_chain_jsonl, verify_tenant_export, Receipt, ReceiptDraft, ReceiptEvent,
+    verify_chain, verify_chain_against_head, verify_chain_jsonl, verify_chain_jsonl_against_head,
+    verify_tenant_export, ChainHead, Receipt, ReceiptDraft, ReceiptEvent,
 };
 pub use resources::{
     committed_quantity, fulfilled_quantity, CommitmentState, InventoryObservation, Resource,
