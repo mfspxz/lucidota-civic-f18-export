@@ -409,3 +409,51 @@ the commit, and the correction lives in the phase journal
 rather than in a rewritten history. Phase 3 disclosed the
 same species of error the same way; the pattern to fix is
 mine, and it is now written down twice.
+
+---
+
+## Phase 7 — content documents, publication pointer (2026-11-24)
+
+Interesting:
+The whole CMS turned out to be one Option<u64> and one
+three-value enum. The source had no publish pointer, so
+"current" and "published" were the same row and every save
+was a publish — an editor halfway through a rewrite was
+live. Separating the two cost a pointer moved only by
+command; everything else (drafts private, rollback as
+republish, withdrawal keeping its history) fell out of
+that one separation.
+
+Interesting:
+The placement of the revision check is the proof. In
+ReviseDocument the expected-revision check runs BEFORE the
+new ContentRevision is minted, so a racing loser leaves no
+orphan revision in the store — the race test can assert
+"exactly two revisions exist", not just "exactly one
+command won". DefineForm had the same order in Phase 5;
+the pattern generalises: validate against committed state
+before creating anything, and failed attempts leave the
+store byte-identical, not merely unsuccessful.
+
+Security:
+F-06 died twice, in two costumes, by the same move. The
+kitchen board was a JSON document holding quantities —
+Phase 4 replaced it with revisioned entities. The
+page_content store was a JSON document holding text —
+Phase 7 replaced it with revisioned entities. Same bug,
+same structural answer, two phases apart: whenever the
+source modelled shared state as a value to overwrite, the
+conversion modelled it as entities mutated by commands,
+and last-write-wins had nowhere left to live.
+
+Bad result:
+My first edit to `command_carried_subject` anchored on
+the middle of the match and closed it early, leaving the
+function's tail outside the function. `cargo check` caught
+it before any commit and the fix was one edit — but it is
+the third phase running where the recorded defect is an
+edit whose author (me) misjudged the surrounding shape.
+The earlier two were fixture collisions; this one was
+structural. The common thread is worth naming: the
+failures are all in *joins* — places where new code meets
+existing shape — never in the new code standing alone.

@@ -407,7 +407,30 @@ at exactly 5, and the loser receives
 `QuantityExhausted{remaining: 0}`. State unchanged: PROVEN.
 Receipt p4-004.
 
-STATE: PROVEN
+PHASE 7 EVIDENCE (2026-11-24): the invariant is now proven in
+F-06's *other* subject matter — the pattern's surviving half.
+The source's page copy and admin configuration were whole-blob
+`page_content` upserts to the end (docs/database.md:787–859,
+1391–1392); their replacement is ContentDocument +
+ContentRevision: structured bodies on immutable revisions,
+publication as a pointer moved only by command, no
+whole-document save path anywhere in the core.
+`racing_editors_exactly_one_revision_minted()` passes: two
+editors race ReviseDocument on one document from the same
+expected revision, barrier-released through the full pipeline;
+exactly one executes, the loser receives
+Conflict{expected: 1, actual: 2}, and — because the kernel
+checks the revision before minting — the document holds
+exactly the winner's one new revision; the loser leaves no
+orphan revision behind. `publish_pointer_names_exactly_one_revision()`
+passes for the reader side: revising after publishing moves
+nothing a reader can observe until a new publish moves the
+pointer, so the half-edited draft the blob pattern served
+interleaved with the live copy is unrepresentable — a reader
+is handed a finished revision or a typed denial. Boundary,
+stated plainly as in Phases 2–4: one kernel serialises the
+race; multi-kernel races are Phase 10's question. State
+unchanged: PROVEN. Receipt p7-003.
 
 ---
 
