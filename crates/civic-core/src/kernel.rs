@@ -1511,7 +1511,10 @@ impl<S: Repository> Kernel<S> {
                 );
                 // One live hold per person per occurrence: a
                 // second hold is not a second seat.
-                let held = match self.store.reservations_for_occurrence(tenant_id, occurrence) {
+                let held = match self
+                    .store
+                    .reservations_for_occurrence(tenant_id, occurrence)
+                {
                     Ok(rs) => rs,
                     Err(e) => return self.unknown_store(e),
                 };

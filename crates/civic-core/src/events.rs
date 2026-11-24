@@ -15,9 +15,7 @@
 //! library is involved, so expansion is exact integer arithmetic
 //! and perfectly reproducible.
 
-use crate::id::{
-    EventId, OccurrenceId, PlaceId, ReservationId, Revision, ScheduleId, TenantId,
-};
+use crate::id::{EventId, OccurrenceId, PlaceId, ReservationId, Revision, ScheduleId, TenantId};
 use serde::{Deserialize, Serialize};
 
 /// A place, minimally (mission Phase 3 brief): identity, tenant,

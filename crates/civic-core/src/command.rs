@@ -506,9 +506,7 @@ impl Command {
                 non_empty("schedule id", schedule.as_str())?;
                 non_empty("event id", event.as_str())?;
                 if *occurrence_count == 0 || *occurrence_count > MAX_OCCURRENCES {
-                    return Err(format!(
-                        "occurrence_count must be in 1..={MAX_OCCURRENCES}"
-                    ));
+                    return Err(format!("occurrence_count must be in 1..={MAX_OCCURRENCES}"));
                 }
                 if *interval_days == 0 {
                     return Err("interval_days must be at least 1".to_string());
@@ -517,9 +515,7 @@ impl Command {
                     return Err("duration_seconds must be positive".to_string());
                 }
                 if *capacity == Some(0) {
-                    return Err(
-                        "capacity Some(0) admits no one; use None for uncapped".to_string()
-                    );
+                    return Err("capacity Some(0) admits no one; use None for uncapped".to_string());
                 }
             }
             Command::ReserveOccurrence {
@@ -534,7 +530,9 @@ impl Command {
                 non_empty("person id", person.as_str())?;
             }
             Command::CancelReservation {
-                tenant, reservation, ..
+                tenant,
+                reservation,
+                ..
             } => {
                 non_empty("tenant id", tenant.as_str())?;
                 non_empty("reservation id", reservation.as_str())?;
