@@ -1,0 +1,350 @@
+# Security Transformation — source bug → target invariant
+
+Mission §30 register for Civic OS. One entry per source failure found in
+the Phase 0 security autopsy (`003-security-autopsy.md`, findings F-01…
+F-10). STATE discipline: an entry is PROVEN only when its named test
+exists and passes against the Civic OS core. No Civic OS code exists
+yet, so **every entry below is STATE: UNKNOWN** — the invariant is
+specified, not proven. Source-side fixes (where the reference app
+already repaired itself) are noted as such and do not change the
+target state.
+
+---
+
+## ST-01 — Unknown tenant resolves to a default tenant
+
+SOURCE FAILURE
+A request on an unrecognized host was served the Glåüm community:
+`getCommunity()` falls back to `DEFAULT_COMMUNITY_SLUG`, whose own
+default is `glaum` (ManyHands docs/database.md:48–49). During the
+tenancy migration a missing tenant table likewise produced "a synthetic
+default community" with a warning (docs/database.md:1399).
+
+CAUSE
+Tenant resolution returned a community on every code path; absence was
+represented as a fallback string, never as a typed "no tenant."
+
+TARGET INVARIANT
+Tenant context is a required, typed input to every repository query
+(mission §3). Missing, unknown, or ambiguous tenant yields
+`AuthorizationVerdict::Deny` before any state is read. There is no
+default tenant value anywhere in the core.
+
+ORGANELLE
+identity / tenant context (ADAPTER per 005 §3) + kernel authorization
+(FITS per 005 §8) — the kernel refuses commands without a bound tenant.
+
+TEST
+`missing_tenant_never_mutates()` — every command in the proving slice
+run with absent, unknown, and ambiguous tenant context; all must Deny
+and leave the store byte-identical.
+
+RECEIPT
+conversion-ledger `secaut-002`; autopsy F-01.
+
+STATE: UNKNOWN
+
+---
+
+## ST-02 — Missing JWT secret upgrades the data path to service-role
+
+SOURCE FAILURE
+The tenant-scoped Supabase client sends a per-community JWT only when
+`SUPABASE_JWT_SECRET` is set; unset, scoped queries fall back to the
+service-role key, which bypasses RLS entirely (docs/database.md:27–29,
+1380). One missing env var silently converted the fenced data path
+into an unfenced one.
+
+CAUSE
+Authority was selected by configuration *presence*: the fallback for
+"cannot prove tenant scope" was a more powerful credential, not a
+refusal.
+
+TARGET INVARIANT
+Storage adapters are constructed with exactly the authority of their
+declared capability (mission §9). A deployment that cannot provide
+tenant fencing cannot advertise the scoped-storage capability; the
+core has no code path that widens authority when configuration is
+absent. Absence → startup Deny, never a stronger key.
+
+ORGANELLE
+storage (ADAPTER per 005 §13) + capability registry — adapter
+capability advertisement is checked by the kernel at bind time.
+
+TEST
+`unfenced_storage_never_binds()` — boot the core with a storage
+adapter that cannot enforce tenant scope; binding must fail and no
+command may execute.
+
+RECEIPT
+conversion-ledger `secaut-003`; autopsy F-02.
+
+STATE: UNKNOWN
+
+---
+
+## ST-03 — Capacity checked, then mutated, in two steps
+
+SOURCE FAILURE
+Shift signup counted occupants and inserted as separate steps; two
+concurrent signups could both take the last slot of a capped shift.
+The source fixed this itself on 2026-08-27 with migration `073`:
+`claim_shift_signup()`, "capacity count + signup insert in one
+advisory-locked transaction, replacing the route's racy
+read-then-insert" (docs/database.md:1402–1405).
+
+CAUSE
+Capacity was a read-side observation, not a property of the mutation;
+nothing serialized the check against the insert.
+
+TARGET INVARIANT
+Claims against capped resources are single atomic commands
+(mission §23): the kernel executes check-and-claim inside one
+transaction against an expected revision, so the last slot can be
+claimed exactly once under any concurrency.
+
+ORGANELLE
+kernel authorization + storage transaction contract
+(`commit(expected_revision, …)`, mission §9).
+
+TEST
+`last_slot_claimed_exactly_once()` — N concurrent claims against a
+capacity-1 occurrence; exactly one succeeds, N−1 receive typed Deny,
+and the receipt chain shows one claim.
+
+RECEIPT
+conversion-ledger `secaut-004`; autopsy F-03. (Source-side fix
+exists; the *target* invariant is unproven until the test runs.)
+
+STATE: UNKNOWN
+
+---
+
+## ST-04 — Applicant attachments in a public bucket
+
+SOURCE FAILURE
+The `application-files` bucket was created public with a public read
+policy (migration `029`); applicant file-upload attachments were
+"readable by anyone holding the object URL" until migration `072`
+made the bucket private with signed-URL reads — the source's
+2026-08-27 security review (docs/database.md:1183–1184, 1357–1360).
+
+CAUSE
+Storage visibility was a bucket-creation default chosen by the
+feature migration, not an invariant of the object-storage layer;
+private data inherited a public default.
+
+TARGET INVARIANT
+Object storage is private by construction (mission §29: private file
+protection is a hard kernel invariant tenants cannot configure
+away). Reads of non-public objects happen only through a
+capability-checked command that mints a short-lived signed URL;
+there is no public-bucket state for tenant file uploads to land in.
+
+ORGANELLE
+object storage (ADAPTER per 005 §17) + kernel authorization.
+
+TEST
+`private_upload_never_publicly_readable()` — upload via the private
+file flow; unauthenticated and cross-tenant fetches of the object URL
+must fail; owner fetch via the read command succeeds.
+
+RECEIPT
+conversion-ledger `secaut-005`; autopsy F-04. (Source-side fix
+exists; target invariant unproven.)
+
+STATE: UNKNOWN
+
+---
+
+## ST-05 — Failed opt-out lookup treated as opt-in
+
+SOURCE FAILURE
+`getNotificationPreferences` fails open: "an errored select fails
+open to all-defaults-ON" — recorded verbatim for both the attunement
+nudge emails (migration `056`, docs/database.md:1276–1278) and the
+event reminder emails (migration `066`, docs/database.md:1330–1331).
+A member whose preference row could not be read was emailed as if
+they had opted in to everything.
+
+CAUSE
+Preference absence/error and preference consent shared one
+representation: defaults-ON. The read failure was modelled as the
+most permissive preference.
+
+TARGET INVARIANT
+Communication consent is fail-closed (mission §23): a preference
+lookup that errors or returns Unknown yields
+`AuthorizationVerdict::Unknown`, and Unknown does not send. Optional
+communication requires a positively read opt-in (or a positively read
+default the member has not overridden — never an error).
+
+ORGANELLE
+messaging / outbox (ADAPTER per 005 §16) — the send command asks the
+policy engine; the outbox refuses Unknown verdicts.
+
+TEST
+`preference_lookup_failure_never_sends()` — inject a failing
+preference store; run the reminder automation; zero messages enter
+the outbox and the run receipt records the Unknown verdict.
+
+RECEIPT
+conversion-ledger `secaut-006`; autopsy F-05.
+
+STATE: UNKNOWN
+
+---
+
+## ST-06 — A shared document as the collaboration state
+
+SOURCE FAILURE
+The catering kitchen board kept its whole state as one JSON value in
+a single `page_content` row (`catering_kitchen_state`,
+docs/database.md:804–806); every save overwrote the entire board.
+The same whole-blob upsert pattern still backs admin-edited
+configuration keys (`config_member_form`, `config_attunement_tasks`,
+…; docs/database.md:787–859, 1391–1392). Concurrent editors silently
+destroyed each other's work — no revision, no conflict, no history.
+
+CAUSE
+Collaboration state was modelled as a document to overwrite rather
+than as entities mutated by commands; last-write-wins was the only
+concurrency semantics a whole-value upsert can have.
+
+TARGET INVARIANT
+Shared state is revisioned entities mutated by typed commands
+(mission §§13–14, 23). A mutation carries an expected revision; a
+stale writer receives a typed conflict, never a silent overwrite.
+There is no whole-document save path in the core.
+
+ORGANELLE
+storage (revision-checked commit contract, mission §9) + domain core
+command model.
+
+TEST
+`stale_write_never_wins()` — two writers mutate the same entity from
+the same revision; the second commit is rejected as a typed conflict
+and the first writer's state survives intact.
+
+RECEIPT
+conversion-ledger `secaut-007`; autopsy F-06.
+
+STATE: UNKNOWN
+
+---
+
+## ST-07 — Kitchen scope: unknown scope selected the live board
+
+SOURCE FAILURE
+The kitchen board kept live and test state under two keys
+(`catering_kitchen_state` / `catering_kitchen_state_test`,
+docs/database.md:804–806), selected by a scope string. As recorded in
+mission §30: an unknown scope selected live — "production represented
+as fallback string behavior." (The selecting code left the repo with
+the board at its 2026-08-26 extraction; the fallback direction is
+mission-recorded, code-level confirmation outstanding — autopsy F-07.)
+
+CAUSE
+Scope was a string parsed at the point of use, with the dangerous
+value as the fall-through.
+
+TARGET INVARIANT
+Scope is a capability-bound explicit enum (mission §30's own target
+shape): a mutation's scope is part of its capability grant, and an
+unrecognized scope value cannot construct an authorized command at
+all — parse failure is Deny, not a default.
+
+ORGANELLE
+kernel authorization (capability lookup precedes execution,
+mission §24 pipeline).
+
+TEST
+`unknown_scope_never_mutates()` — submit commands bearing unknown,
+empty, and near-miss scope values against both scopes; all Deny, no
+receipt of execution, store unchanged. (This is mission §30's example
+test, adopted verbatim.)
+
+RECEIPT
+conversion-ledger `secaut-008`; autopsy F-07.
+
+STATE: UNKNOWN
+
+---
+
+## ST-08 — Missing usage table → AI helper runs uncapped
+
+SOURCE FAILURE
+"If the table is missing the helper warns once and runs uncapped"
+(`assistant_usage`, docs/database.md:865–867; repeated at migration
+`079`, docs/database.md:1385–1386). A deployment error silently
+removed the AI helper's daily/monthly turn caps; the only signal was
+a warning log.
+
+CAUSE
+The cost cap was enforced by consulting a ledger whose absence was
+treated as "no usage yet" — infrastructure failure was converted
+into authorization to spend.
+
+TARGET INVARIANT
+AI acts only by proposal through the authority pipeline
+(mission §24); its budget is a capability constraint checked by the
+kernel. If the usage ledger cannot be read, the verdict is Unknown
+and Unknown does not mutate — the helper refuses the turn rather
+than running uncapped.
+
+ORGANELLE
+kernel authorization + ledger (FITS per 005 §§8, 10) — the usage
+check reads the same receipted ledger the kernel already trusts.
+
+TEST
+`missing_usage_ledger_never_authorizes_ai()` — remove/deny the usage
+store; submit AI-proposed commands; all are refused with an Unknown
+verdict and no model call is dispatched.
+
+RECEIPT
+conversion-ledger `secaut-009`; autopsy F-08.
+
+STATE: UNKNOWN
+
+---
+
+## ST-09 — Demo flag grants guest organizer entry
+
+SOURCE FAILURE
+A tenant whose `settings` JSONB carries `demo: true` is an "open demo
+community — guest organizer entry" (`lib/demo.ts`;
+docs/database.md:65–66): an unauthenticated guest receives organizer
+entry. Intentional for the seeded demo tenant (nightly reset, mail
+and push suppressed), but the only barrier between any production
+tenant and unauthenticated organizer mutation is a boolean inside a
+settings blob that admin endpoints write.
+
+CAUSE
+A privileged authentication bypass was modelled as tenant
+*configuration* — the class of thing mission §29 forbids configuring
+away: "Configuration decides business policy. It does not decide
+whether the security kernel exists."
+
+TARGET INVARIANT
+Every mutation requires an `AuthenticatedPrincipal` (mission §5);
+there is no configuration value that mints one. A demo deployment
+gets its guest access as an explicitly scoped principal with
+demo-only capabilities in a demo *tenant*, issued by the identity
+adapter — visibly, in the capability registry, never as a settings
+side effect.
+
+ORGANELLE
+identity (ADAPTER per 005 §3; canonical principal gap noted at
+005 §3a) + kernel authorization.
+
+TEST
+`no_config_value_mints_a_principal()` — flip every tenant
+configuration flag the demo surface uses; unauthenticated mutation
+attempts still Deny, and the capability registry contains no
+config-issued grant.
+
+RECEIPT
+conversion-ledger `secaut-010`; autopsy F-09. (Guest principal's
+exact source-side capabilities: UNKNOWN, `lib/demo.ts` not read.)
+
+STATE: UNKNOWN
