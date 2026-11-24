@@ -275,3 +275,27 @@ f15-003 also discharges the ledger's stale-sidecar
 debt consolidation 60 §3 flagged (the sidecar had
 covered the ledger only through f10-003): the
 ledger is re-signed at this commit's bytes.
+
+---
+
+## Addendum — the export's test verdict, supplied (2026-11-24, §35 refresh #2)
+
+The Proof section above stops at the export log's
+missing test exit, and §18's failure (3) records the
+export's test result as unproven by that log. That
+was true of the log as it then stood (cited above as
+sha256 `1e462e41c8680370…`). The relaunched
+clean-export run completed the log:
+`~/workspace/civic-fu15-export-gates.txt` as it now
+stands (sha256 `22166aafc5f44c9f8…`) records
+`fmt_exit=0`, `clippy_exit=0` and `test_exit=0` —
+**174 passed / 0 failed** across the workspace
+suites, `serve_skin`'s two E2E tests among them.
+The verdict this journal left unclaimed is claimed
+now, on that evidence: follow-up 15's route stood
+inside a full clean-export gate. Nothing above is
+rewritten; this addendum supersedes only the two
+passages that left the verdict unclaimed, and the
+§18(b) `BLOG_FACTS` claim it owed is added by the
+§35 refresh that writes this addendum (follow-up
+24, `followup-report-refresh-2.md`).

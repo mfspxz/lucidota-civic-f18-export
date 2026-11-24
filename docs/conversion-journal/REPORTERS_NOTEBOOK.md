@@ -1759,3 +1759,55 @@ re-verdict propagation across nodes, and any mesh
 transport to carry dispositions.
 Journal: followup-reverdict.md; receipts
 f7-001…f7-003.
+
+## Follow-up — §35 refresh #2: the deferred claims come home (2026-11-24)
+
+Three follow-ups ended their journals with the same
+sentence in different words — a `BLOG_FACTS` claim
+for this is owed to the next §35 refresh — and this
+was the refresh. Follow-up 18's pagination
+mechanism, follow-up 15's hosted skin route and
+follow-up 20's pricing of the paginated walk now
+stand as claims on their own receipts and tests.
+Follow-up 20's is the one that closes a named
+UNKNOWN — follow-up 18's "nobody has priced a
+500-limit walk of a long chain under concurrency" —
+and it closes it with the reader's price stated,
+not smoothed: the bounded form costs round trips,
+and the claim says so in numbers.
+
+Interesting:
+The generator earned its keep three times in one
+pass. Two of the newest claims (follow-ups 21 and
+23) carried their evidence as prose — the facts
+were true and the anchors were ungrammatical, so
+both would have reported UNRESOLVED. And a claim
+green since refresh #1 had quietly gone stale:
+follow-up 17 renamed follow-up 9's gate test when
+it built the unpair verb, and the old anchor
+resolved to nothing. §35's resolution check is the
+part of the report that reads backwards; a report
+that only moved forward would have missed all
+three. The anchors are repaired, the claim texts
+untouched, each repair receipted.
+
+Bad result (the environment's, not the code's):
+The first gates attempt died in a write-layer
+EPERM episode — rust-lld refused its outputs
+inside a clean export and a log redirect failed
+outright — and the re-run waited the episode out
+on content-verified probes (an hour, most of it
+with even appends refused). When the gates ran
+they were green at the first asking: fmt clean,
+clippy clean, 197/197 on a clean export of HEAD.
+
+The pair refresh #1 left pending is settled as
+standing: follow-up 7's completion confirmed the
+terminal-rejection DISPROVEN verbatim and the
+re-verdict-for-terminal-rejections UNKNOWN beside
+it — the mechanism that landed settles conflicts,
+and a rejected op still has no path back. The
+count moved 25 → 32 proven-resolved, 0 unresolved,
+5 UNKNOWN, 2 DISPROVEN. Journal:
+followup-report-refresh-2.md; receipts
+f24-001…f24-004.
