@@ -7,7 +7,9 @@ exists and passes against the Civic OS core. At Phase 0 no Civic OS
 code existed and every entry was UNKNOWN. **Phase 1 update
 (2026-11-24): ST-01, ST-02, ST-06, ST-07, ST-09 are now PROVEN** —
 each carries a PHASE 1 EVIDENCE block naming its passing test.
-ST-03, ST-04, ST-05, ST-08 remain UNKNOWN (later phases).
+**Phase 3 update (2026-11-24): ST-03 is now PROVEN** — see its
+PHASE 3 EVIDENCE block. ST-04, ST-05, ST-08 remain UNKNOWN
+(later phases).
 Source-side fixes (where the reference app already repaired
 itself) are noted as such and do not change the target state.
 
@@ -135,7 +137,29 @@ RECEIPT
 conversion-ledger `secaut-004`; autopsy F-03. (Source-side fix
 exists; the *target* invariant is unproven until the test runs.)
 
-STATE: UNKNOWN
+PHASE 3 EVIDENCE (2026-11-24)
+The named test exists and passes: `last_slot_claimed_exactly_once`
+(crates/civic-store/tests/events.rs) — 8 principals race on a
+barrier for the single seat of a capacity-1 occurrence through
+the full kernel pipeline; exactly one claim executes, 7 receive
+`Deny(CapacityExhausted { capacity: 1 })`, `seats_taken` ends at
+1, exactly one `OccurrenceReserved` receipt exists, and the
+chain verifies. A second race at capacity 3 with 10 racers
+(`capacity_never_oversells_under_race`) lands exactly 3 claims.
+The invariant is structural, not a check someone remembered:
+`ReserveOccurrence` carries no expected revision and no
+capacity observation; the store surface has no remaining-
+capacity read and no `seats_taken` write outside the kernel's
+reserve/cancel transactions; the check reads the occurrence
+inside the claim's own expected-revision commit. Workspace at
+the time of the run: 35/35 tests green, fmt + clippy clean.
+Conversion receipts: `p3-001`…`p3-006`; commits `0970201`,
+`d7b08f5`, `0948a9e`, `3fbd286`, `ac31e79`. Honest boundary
+(same as Phase 2's): the race serialises through one kernel —
+two kernels racing on shared storage is Phase 10's problem,
+named in journal `phase-3-events.md`.
+
+STATE: PROVEN
 
 ---
 

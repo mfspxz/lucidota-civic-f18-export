@@ -140,3 +140,49 @@ work orders (derived achievement) or stay a purely declared
 marker is undesigned; Phase 2 ships the declared marker only,
 because deriving it silently would contradict the "nothing
 promotes itself" rule the rest of the core follows.
+
+## Phase 3 — events, schedules, reservations (2026-11-24)
+
+Security:
+The F-03 race did not get a lock, a check, or a retry loop.
+It got deleted as a shape. `ReserveOccurrence` carries no
+expected revision and no observed capacity, and the store
+surface has no remaining-capacity read — so the
+count-then-insert sequence cannot be written against this
+API at all. The source fixed the same bug with an
+advisory-locked RPC that only `service_role` may call; here
+the fix is that an Attendee with a self-only capability makes
+the claim and the claim is atomic. The bug class died and no
+authority had to grow to kill it.
+
+Interesting:
+Capacity is a counter on the occurrence, not a count of
+reservations. Counting would make every claim read the whole
+reservation set and then race its own read; the counter makes
+the claim a single-entity expected-revision commit. The
+reservation rows remain the record of *who*; the counter is
+the record of *how many*, and exactly two commands may move
+it.
+
+Interesting:
+Deterministic expansion wants deterministic ids, and the
+core's rule is "never invent an id." The reconciliation:
+derive them — `{schedule}#occ-{index}`. An id that is a pure
+function of its parent is not invented; it is computed, and
+anyone can recompute it. Same input, same world.
+
+Bad result:
+My first replay test compared store digests across a kernel
+rebind and failed: bootstrap grants are additive at bind, so
+the operator grant existed twice after reopening. The store
+had replayed perfectly; the comparison was wrong. Phase 1
+semantics, Phase 3 lesson — compare the replayed store, not
+the rebound kernel.
+
+Process (recorded against myself):
+The tests commit was made with `git add -A`, sweeping
+earlier lanes' untracked scratch (a whole website checkout)
+into `ac31e79`. Corrective commit `65fa504` untracks them;
+history keeps the bloat because history here is append-only.
+Selective staging is not a style preference; it is the rule
+the same mistake keeps teaching.
