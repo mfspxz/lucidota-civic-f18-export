@@ -16,11 +16,15 @@
 use civic_core::capability::{CapabilityGrant, Membership, Role};
 use civic_core::domain::{Assignment, Dependency, Milestone, Organization, Project, WorkOrder};
 use civic_core::events::{Event, Place, Reservation, Schedule, ScheduleOccurrence};
+use civic_core::forms::{
+    FileAccessGrant, FileReference, FormDefinition, FormRevision, Submission,
+};
 use civic_core::id::{
-    AssignmentId, DependencyId, EventId, InventoryObservationId, MembershipId, MilestoneId,
-    OccurrenceId, OrganizationId, PersonId, PlaceId, ProjectId, ReservationId,
-    ResourceCommitmentId, ResourceId, ResourceNeedId, ResourceOfferId, Revision, RoleId,
-    ScheduleId, TenantId, WorkOrderId,
+    AssignmentId, DependencyId, EventId, FileGrantId, FileReferenceId, FormDefinitionId,
+    FormRevisionId, InventoryObservationId, MembershipId, MilestoneId, OccurrenceId,
+    OrganizationId, PersonId, PlaceId, ProjectId, ReservationId, ResourceCommitmentId,
+    ResourceId, ResourceNeedId, ResourceOfferId, Revision, RoleId, ScheduleId, SubmissionId,
+    TenantId, WorkOrderId,
 };
 use civic_core::identity::{IdentityBinding, Person};
 use civic_core::receipt::Receipt;
@@ -28,11 +32,12 @@ use civic_core::resources::{
     InventoryObservation, Resource, ResourceCommitment, ResourceNeed, ResourceOffer,
 };
 use civic_core::store::{
-    AssignmentStore, DependencyStore, EventStore, GrantStore, IdentityBindingStore,
-    InventoryObservationStore, MembershipStore, MilestoneStore, OccurrenceStore, OrganizationStore,
-    PersonStore, PlaceStore, ProjectStore, ReceiptStore, Repository, ReservationStore,
-    ResourceCommitmentStore, ResourceNeedStore, ResourceOfferStore, ResourceStore, RoleStore,
-    ScheduleStore, StoreCapabilities, StoreError, TenantStore, WorkOrderStore,
+    AssignmentStore, DependencyStore, EventStore, FileAccessGrantStore, FileReferenceStore,
+    FormDefinitionStore, GrantStore, IdentityBindingStore, InventoryObservationStore,
+    MembershipStore, MilestoneStore, OccurrenceStore, OrganizationStore, PersonStore, PlaceStore,
+    ProjectStore, ReceiptStore, Repository, ReservationStore, ResourceCommitmentStore,
+    ResourceNeedStore, ResourceOfferStore, ResourceStore, RoleStore, ScheduleStore,
+    StoreCapabilities, StoreError, SubmissionStore, TenantStore, WorkOrderStore,
 };
 use civic_core::tenant::Tenant;
 use sha2::{Digest, Sha256};
@@ -94,6 +99,11 @@ pub struct MemoryStore {
     offers: BTreeMap<Key, ResourceOffer>,
     commitments: BTreeMap<Key, ResourceCommitment>,
     observations: BTreeMap<Key, InventoryObservation>,
+    forms: BTreeMap<Key, FormDefinition>,
+    form_revisions: BTreeMap<Key, FormRevision>,
+    submissions: BTreeMap<Key, Submission>,
+    file_references: BTreeMap<Key, FileReference>,
+    file_grants: BTreeMap<Key, FileAccessGrant>,
     receipts: Vec<Receipt>,
     advertised: Option<StoreCapabilities>,
 }
@@ -143,6 +153,11 @@ impl MemoryStore {
             "offers": self.offers.values().collect::<Vec<_>>(),
             "commitments": self.commitments.values().collect::<Vec<_>>(),
             "observations": self.observations.values().collect::<Vec<_>>(),
+            "forms": self.forms.values().collect::<Vec<_>>(),
+            "form_revisions": self.form_revisions.values().collect::<Vec<_>>(),
+            "submissions": self.submissions.values().collect::<Vec<_>>(),
+            "file_references": self.file_references.values().collect::<Vec<_>>(),
+            "file_grants": self.file_grants.values().collect::<Vec<_>>(),
             "receipts": self.receipts,
         });
         hex::encode(Sha256::digest(
@@ -906,6 +921,186 @@ impl InventoryObservationStore for MemoryStore {
     }
 }
 
+impl FormDefinitionStore for MemoryStore {
+    fn get_form(
+        &self,
+        tenant: &TenantId,
+        id: &FormDefinitionId,
+    ) -> Result<Option<FormDefinition>, StoreError> {
+        Ok(self.forms.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_form(&self, id: &FormDefinitionId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .forms
+            .values()
+            .find(|f| f.id == *id)
+            .map(|f| f.tenant.clone()))
+    }
+    fn commit_form(
+        &mut self,
+        expected: Option<Revision>,
+        form: FormDefinition,
+    ) -> Result<(), StoreError> {
+        let k = key(&form.tenant, form.id.as_str());
+        check_commit(self.forms.get(&k).map(|f| f.revision), expected, "form")?;
+        self.forms.insert(k, form);
+        Ok(())
+    }
+    fn get_form_revision(
+        &self,
+        tenant: &TenantId,
+        id: &FormRevisionId,
+    ) -> Result<Option<FormRevision>, StoreError> {
+        Ok(self.form_revisions.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn revisions_for_form(
+        &self,
+        tenant: &TenantId,
+        form: &FormDefinitionId,
+    ) -> Result<Vec<FormRevision>, StoreError> {
+        Ok(self
+            .form_revisions
+            .values()
+            .filter(|r| r.tenant == *tenant && r.form == *form)
+            .cloned()
+            .collect())
+    }
+    fn commit_form_revision(
+        &mut self,
+        expected: Option<Revision>,
+        revision: FormRevision,
+    ) -> Result<(), StoreError> {
+        let k = key(&revision.tenant, revision.id.as_str());
+        check_commit(
+            self.form_revisions.get(&k).map(|r| r.revision),
+            expected,
+            "form revision",
+        )?;
+        self.form_revisions.insert(k, revision);
+        Ok(())
+    }
+}
+
+impl SubmissionStore for MemoryStore {
+    fn get_submission(
+        &self,
+        tenant: &TenantId,
+        id: &SubmissionId,
+    ) -> Result<Option<Submission>, StoreError> {
+        Ok(self.submissions.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_submission(&self, id: &SubmissionId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .submissions
+            .values()
+            .find(|s| s.id == *id)
+            .map(|s| s.tenant.clone()))
+    }
+    fn submissions_for_form(
+        &self,
+        tenant: &TenantId,
+        form: &FormDefinitionId,
+    ) -> Result<Vec<Submission>, StoreError> {
+        Ok(self
+            .submissions
+            .values()
+            .filter(|s| s.tenant == *tenant && s.form == *form)
+            .cloned()
+            .collect())
+    }
+    fn commit_submission(
+        &mut self,
+        expected: Option<Revision>,
+        submission: Submission,
+    ) -> Result<(), StoreError> {
+        let k = key(&submission.tenant, submission.id.as_str());
+        check_commit(
+            self.submissions.get(&k).map(|s| s.revision),
+            expected,
+            "submission",
+        )?;
+        self.submissions.insert(k, submission);
+        Ok(())
+    }
+}
+
+impl FileReferenceStore for MemoryStore {
+    fn get_file_reference(
+        &self,
+        tenant: &TenantId,
+        id: &FileReferenceId,
+    ) -> Result<Option<FileReference>, StoreError> {
+        Ok(self.file_references.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_file_reference(
+        &self,
+        id: &FileReferenceId,
+    ) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .file_references
+            .values()
+            .find(|f| f.id == *id)
+            .map(|f| f.tenant.clone()))
+    }
+    fn commit_file_reference(
+        &mut self,
+        expected: Option<Revision>,
+        reference: FileReference,
+    ) -> Result<(), StoreError> {
+        let k = key(&reference.tenant, reference.id.as_str());
+        check_commit(
+            self.file_references.get(&k).map(|f| f.revision),
+            expected,
+            "file reference",
+        )?;
+        self.file_references.insert(k, reference);
+        Ok(())
+    }
+}
+
+impl FileAccessGrantStore for MemoryStore {
+    fn get_file_grant(
+        &self,
+        tenant: &TenantId,
+        id: &FileGrantId,
+    ) -> Result<Option<FileAccessGrant>, StoreError> {
+        Ok(self.file_grants.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_file_grant(&self, id: &FileGrantId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .file_grants
+            .values()
+            .find(|g| g.id == *id)
+            .map(|g| g.tenant.clone()))
+    }
+    fn grants_for_file(
+        &self,
+        tenant: &TenantId,
+        file: &FileReferenceId,
+    ) -> Result<Vec<FileAccessGrant>, StoreError> {
+        Ok(self
+            .file_grants
+            .values()
+            .filter(|g| g.tenant == *tenant && g.file == *file)
+            .cloned()
+            .collect())
+    }
+    fn commit_file_grant(
+        &mut self,
+        expected: Option<Revision>,
+        grant: FileAccessGrant,
+    ) -> Result<(), StoreError> {
+        let k = key(&grant.tenant, grant.id.as_str());
+        check_commit(
+            self.file_grants.get(&k).map(|g| g.revision),
+            expected,
+            "file grant",
+        )?;
+        self.file_grants.insert(k, grant);
+        Ok(())
+    }
+}
+
 impl ReceiptStore for MemoryStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
         Ok(self.receipts.clone())
@@ -1092,6 +1287,26 @@ fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
         "put_observation" => {
             let o: InventoryObservation = entity_from(entity)?;
             inner.commit_observation(expected_for(o.revision), o)
+        }
+        "put_form" => {
+            let f: FormDefinition = entity_from(entity)?;
+            inner.commit_form(expected_for(f.revision), f)
+        }
+        "put_form_revision" => {
+            let r: FormRevision = entity_from(entity)?;
+            inner.commit_form_revision(expected_for(r.revision), r)
+        }
+        "put_submission" => {
+            let s: Submission = entity_from(entity)?;
+            inner.commit_submission(expected_for(s.revision), s)
+        }
+        "put_file_reference" => {
+            let f: FileReference = entity_from(entity)?;
+            inner.commit_file_reference(expected_for(f.revision), f)
+        }
+        "put_file_grant" => {
+            let g: FileAccessGrant = entity_from(entity)?;
+            inner.commit_file_grant(expected_for(g.revision), g)
         }
         "append_receipt" => {
             let r: Receipt = entity_from(entity)?;
@@ -1713,6 +1928,149 @@ impl InventoryObservationStore for AppendLogStore {
             "put_observation",
             observation,
             self.inner.commit_observation(expected, observation.clone())
+        )
+    }
+}
+
+impl FormDefinitionStore for AppendLogStore {
+    fn get_form(
+        &self,
+        tenant: &TenantId,
+        id: &FormDefinitionId,
+    ) -> Result<Option<FormDefinition>, StoreError> {
+        self.inner.get_form(tenant, id)
+    }
+    fn locate_form(&self, id: &FormDefinitionId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_form(id)
+    }
+    fn commit_form(
+        &mut self,
+        expected: Option<Revision>,
+        form: FormDefinition,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_form",
+            form,
+            self.inner.commit_form(expected, form.clone())
+        )
+    }
+    fn get_form_revision(
+        &self,
+        tenant: &TenantId,
+        id: &FormRevisionId,
+    ) -> Result<Option<FormRevision>, StoreError> {
+        self.inner.get_form_revision(tenant, id)
+    }
+    fn revisions_for_form(
+        &self,
+        tenant: &TenantId,
+        form: &FormDefinitionId,
+    ) -> Result<Vec<FormRevision>, StoreError> {
+        self.inner.revisions_for_form(tenant, form)
+    }
+    fn commit_form_revision(
+        &mut self,
+        expected: Option<Revision>,
+        revision: FormRevision,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_form_revision",
+            revision,
+            self.inner.commit_form_revision(expected, revision.clone())
+        )
+    }
+}
+
+impl SubmissionStore for AppendLogStore {
+    fn get_submission(
+        &self,
+        tenant: &TenantId,
+        id: &SubmissionId,
+    ) -> Result<Option<Submission>, StoreError> {
+        self.inner.get_submission(tenant, id)
+    }
+    fn locate_submission(&self, id: &SubmissionId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_submission(id)
+    }
+    fn submissions_for_form(
+        &self,
+        tenant: &TenantId,
+        form: &FormDefinitionId,
+    ) -> Result<Vec<Submission>, StoreError> {
+        self.inner.submissions_for_form(tenant, form)
+    }
+    fn commit_submission(
+        &mut self,
+        expected: Option<Revision>,
+        submission: Submission,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_submission",
+            submission,
+            self.inner.commit_submission(expected, submission.clone())
+        )
+    }
+}
+
+impl FileReferenceStore for AppendLogStore {
+    fn get_file_reference(
+        &self,
+        tenant: &TenantId,
+        id: &FileReferenceId,
+    ) -> Result<Option<FileReference>, StoreError> {
+        self.inner.get_file_reference(tenant, id)
+    }
+    fn locate_file_reference(
+        &self,
+        id: &FileReferenceId,
+    ) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_file_reference(id)
+    }
+    fn commit_file_reference(
+        &mut self,
+        expected: Option<Revision>,
+        reference: FileReference,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_file_reference",
+            reference,
+            self.inner.commit_file_reference(expected, reference.clone())
+        )
+    }
+}
+
+impl FileAccessGrantStore for AppendLogStore {
+    fn get_file_grant(
+        &self,
+        tenant: &TenantId,
+        id: &FileGrantId,
+    ) -> Result<Option<FileAccessGrant>, StoreError> {
+        self.inner.get_file_grant(tenant, id)
+    }
+    fn locate_file_grant(&self, id: &FileGrantId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_file_grant(id)
+    }
+    fn grants_for_file(
+        &self,
+        tenant: &TenantId,
+        file: &FileReferenceId,
+    ) -> Result<Vec<FileAccessGrant>, StoreError> {
+        self.inner.grants_for_file(tenant, file)
+    }
+    fn commit_file_grant(
+        &mut self,
+        expected: Option<Revision>,
+        grant: FileAccessGrant,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_file_grant",
+            grant,
+            self.inner.commit_file_grant(expected, grant.clone())
         )
     }
 }
