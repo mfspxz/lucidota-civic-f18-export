@@ -103,6 +103,8 @@ fn main() {
         "civic-host",
         "civic-project",
         "civic-tools",
+        "civic-organelle",
+        "civic-skin",
     ] {
         let base = repo.join("crates").join(krate);
         let mut files = Vec::new();
