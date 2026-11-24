@@ -15,16 +15,19 @@
 
 use civic_core::capability::{CapabilityGrant, Membership, Role};
 use civic_core::domain::{Assignment, Dependency, Milestone, Organization, Project, WorkOrder};
+use civic_core::events::{Event, Place, Reservation, Schedule, ScheduleOccurrence};
 use civic_core::id::{
-    AssignmentId, DependencyId, MembershipId, MilestoneId, OrganizationId, PersonId, ProjectId,
-    Revision, RoleId, TenantId, WorkOrderId,
+    AssignmentId, DependencyId, EventId, MembershipId, MilestoneId, OccurrenceId, OrganizationId,
+    PersonId, PlaceId, ProjectId, ReservationId, Revision, RoleId, ScheduleId, TenantId,
+    WorkOrderId,
 };
 use civic_core::identity::{IdentityBinding, Person};
 use civic_core::receipt::Receipt;
 use civic_core::store::{
-    AssignmentStore, DependencyStore, GrantStore, IdentityBindingStore, MembershipStore,
-    MilestoneStore, OrganizationStore, PersonStore, ProjectStore, ReceiptStore, Repository,
-    RoleStore, StoreCapabilities, StoreError, TenantStore, WorkOrderStore,
+    AssignmentStore, DependencyStore, EventStore, GrantStore, IdentityBindingStore,
+    MembershipStore, MilestoneStore, OccurrenceStore, OrganizationStore, PersonStore, PlaceStore,
+    ProjectStore, ReceiptStore, Repository, ReservationStore, RoleStore, ScheduleStore,
+    StoreCapabilities, StoreError, TenantStore, WorkOrderStore,
 };
 use civic_core::tenant::Tenant;
 use sha2::{Digest, Sha256};
@@ -76,6 +79,11 @@ pub struct MemoryStore {
     assignments: BTreeMap<Key, Assignment>,
     dependencies: BTreeMap<Key, Dependency>,
     milestones: BTreeMap<Key, Milestone>,
+    places: BTreeMap<Key, Place>,
+    events: BTreeMap<Key, Event>,
+    schedules: BTreeMap<Key, Schedule>,
+    occurrences: BTreeMap<Key, ScheduleOccurrence>,
+    reservations: BTreeMap<Key, Reservation>,
     receipts: Vec<Receipt>,
     advertised: Option<StoreCapabilities>,
 }
@@ -115,6 +123,11 @@ impl MemoryStore {
             "assignments": self.assignments.values().collect::<Vec<_>>(),
             "dependencies": self.dependencies.values().collect::<Vec<_>>(),
             "milestones": self.milestones.values().collect::<Vec<_>>(),
+            "places": self.places.values().collect::<Vec<_>>(),
+            "events": self.events.values().collect::<Vec<_>>(),
+            "schedules": self.schedules.values().collect::<Vec<_>>(),
+            "occurrences": self.occurrences.values().collect::<Vec<_>>(),
+            "reservations": self.reservations.values().collect::<Vec<_>>(),
             "receipts": self.receipts,
         });
         hex::encode(Sha256::digest(
@@ -511,6 +524,163 @@ impl MilestoneStore for MemoryStore {
     }
 }
 
+impl PlaceStore for MemoryStore {
+    fn get_place(&self, tenant: &TenantId, id: &PlaceId) -> Result<Option<Place>, StoreError> {
+        Ok(self.places.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_place(&self, id: &PlaceId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .places
+            .values()
+            .find(|p| p.id == *id)
+            .map(|p| p.tenant.clone()))
+    }
+    fn commit_place(&mut self, expected: Option<Revision>, place: Place) -> Result<(), StoreError> {
+        let k = key(&place.tenant, place.id.as_str());
+        check_commit(self.places.get(&k).map(|p| p.revision), expected, "place")?;
+        self.places.insert(k, place);
+        Ok(())
+    }
+}
+
+impl EventStore for MemoryStore {
+    fn get_event(&self, tenant: &TenantId, id: &EventId) -> Result<Option<Event>, StoreError> {
+        Ok(self.events.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_event(&self, id: &EventId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .events
+            .values()
+            .find(|e| e.id == *id)
+            .map(|e| e.tenant.clone()))
+    }
+    fn commit_event(&mut self, expected: Option<Revision>, event: Event) -> Result<(), StoreError> {
+        let k = key(&event.tenant, event.id.as_str());
+        check_commit(self.events.get(&k).map(|e| e.revision), expected, "event")?;
+        self.events.insert(k, event);
+        Ok(())
+    }
+}
+
+impl ScheduleStore for MemoryStore {
+    fn get_schedule(
+        &self,
+        tenant: &TenantId,
+        id: &ScheduleId,
+    ) -> Result<Option<Schedule>, StoreError> {
+        Ok(self.schedules.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_schedule(&self, id: &ScheduleId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .schedules
+            .values()
+            .find(|s| s.id == *id)
+            .map(|s| s.tenant.clone()))
+    }
+    fn commit_schedule(
+        &mut self,
+        expected: Option<Revision>,
+        schedule: Schedule,
+    ) -> Result<(), StoreError> {
+        let k = key(&schedule.tenant, schedule.id.as_str());
+        check_commit(
+            self.schedules.get(&k).map(|s| s.revision),
+            expected,
+            "schedule",
+        )?;
+        self.schedules.insert(k, schedule);
+        Ok(())
+    }
+}
+
+impl OccurrenceStore for MemoryStore {
+    fn get_occurrence(
+        &self,
+        tenant: &TenantId,
+        id: &OccurrenceId,
+    ) -> Result<Option<ScheduleOccurrence>, StoreError> {
+        Ok(self.occurrences.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_occurrence(&self, id: &OccurrenceId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .occurrences
+            .values()
+            .find(|o| o.id == *id)
+            .map(|o| o.tenant.clone()))
+    }
+    fn occurrences_for_schedule(
+        &self,
+        tenant: &TenantId,
+        schedule: &ScheduleId,
+    ) -> Result<Vec<ScheduleOccurrence>, StoreError> {
+        let mut found: Vec<ScheduleOccurrence> = self
+            .occurrences
+            .values()
+            .filter(|o| o.tenant == *tenant && o.schedule == *schedule)
+            .cloned()
+            .collect();
+        found.sort_by_key(|o| o.index);
+        Ok(found)
+    }
+    fn commit_occurrence(
+        &mut self,
+        expected: Option<Revision>,
+        occurrence: ScheduleOccurrence,
+    ) -> Result<(), StoreError> {
+        let k = key(&occurrence.tenant, occurrence.id.as_str());
+        check_commit(
+            self.occurrences.get(&k).map(|o| o.revision),
+            expected,
+            "occurrence",
+        )?;
+        self.occurrences.insert(k, occurrence);
+        Ok(())
+    }
+}
+
+impl ReservationStore for MemoryStore {
+    fn get_reservation(
+        &self,
+        tenant: &TenantId,
+        id: &ReservationId,
+    ) -> Result<Option<Reservation>, StoreError> {
+        Ok(self.reservations.get(&key(tenant, id.as_str())).cloned())
+    }
+    fn locate_reservation(&self, id: &ReservationId) -> Result<Option<TenantId>, StoreError> {
+        Ok(self
+            .reservations
+            .values()
+            .find(|r| r.id == *id)
+            .map(|r| r.tenant.clone()))
+    }
+    fn reservations_for_occurrence(
+        &self,
+        tenant: &TenantId,
+        occurrence: &OccurrenceId,
+    ) -> Result<Vec<Reservation>, StoreError> {
+        Ok(self
+            .reservations
+            .values()
+            .filter(|r| r.tenant == *tenant && r.occurrence == *occurrence)
+            .cloned()
+            .collect())
+    }
+    fn commit_reservation(
+        &mut self,
+        expected: Option<Revision>,
+        reservation: Reservation,
+    ) -> Result<(), StoreError> {
+        let k = key(&reservation.tenant, reservation.id.as_str());
+        check_commit(
+            self.reservations.get(&k).map(|r| r.revision),
+            expected,
+            "reservation",
+        )?;
+        self.reservations.insert(k, reservation);
+        Ok(())
+    }
+}
+
 impl ReceiptStore for MemoryStore {
     fn receipts(&self) -> Result<Vec<Receipt>, StoreError> {
         Ok(self.receipts.clone())
@@ -657,6 +827,26 @@ fn replay_line(inner: &mut MemoryStore, line: &str) -> Result<(), StoreError> {
         "put_milestone" => {
             let m: Milestone = entity_from(entity)?;
             inner.commit_milestone(expected_for(m.revision), m)
+        }
+        "put_place" => {
+            let p: Place = entity_from(entity)?;
+            inner.commit_place(expected_for(p.revision), p)
+        }
+        "put_event" => {
+            let e: Event = entity_from(entity)?;
+            inner.commit_event(expected_for(e.revision), e)
+        }
+        "put_schedule" => {
+            let s: Schedule = entity_from(entity)?;
+            inner.commit_schedule(expected_for(s.revision), s)
+        }
+        "put_occurrence" => {
+            let o: ScheduleOccurrence = entity_from(entity)?;
+            inner.commit_occurrence(expected_for(o.revision), o)
+        }
+        "put_reservation" => {
+            let r: Reservation = entity_from(entity)?;
+            inner.commit_reservation(expected_for(r.revision), r)
         }
         "append_receipt" => {
             let r: Receipt = entity_from(entity)?;
@@ -992,6 +1182,129 @@ impl MilestoneStore for AppendLogStore {
             "put_milestone",
             milestone,
             self.inner.commit_milestone(expected, milestone.clone())
+        )
+    }
+}
+
+impl PlaceStore for AppendLogStore {
+    fn get_place(&self, tenant: &TenantId, id: &PlaceId) -> Result<Option<Place>, StoreError> {
+        self.inner.get_place(tenant, id)
+    }
+    fn locate_place(&self, id: &PlaceId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_place(id)
+    }
+    fn commit_place(&mut self, expected: Option<Revision>, place: Place) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_place",
+            place,
+            self.inner.commit_place(expected, place.clone())
+        )
+    }
+}
+
+impl EventStore for AppendLogStore {
+    fn get_event(&self, tenant: &TenantId, id: &EventId) -> Result<Option<Event>, StoreError> {
+        self.inner.get_event(tenant, id)
+    }
+    fn locate_event(&self, id: &EventId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_event(id)
+    }
+    fn commit_event(&mut self, expected: Option<Revision>, event: Event) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_event",
+            event,
+            self.inner.commit_event(expected, event.clone())
+        )
+    }
+}
+
+impl ScheduleStore for AppendLogStore {
+    fn get_schedule(
+        &self,
+        tenant: &TenantId,
+        id: &ScheduleId,
+    ) -> Result<Option<Schedule>, StoreError> {
+        self.inner.get_schedule(tenant, id)
+    }
+    fn locate_schedule(&self, id: &ScheduleId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_schedule(id)
+    }
+    fn commit_schedule(
+        &mut self,
+        expected: Option<Revision>,
+        schedule: Schedule,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_schedule",
+            schedule,
+            self.inner.commit_schedule(expected, schedule.clone())
+        )
+    }
+}
+
+impl OccurrenceStore for AppendLogStore {
+    fn get_occurrence(
+        &self,
+        tenant: &TenantId,
+        id: &OccurrenceId,
+    ) -> Result<Option<ScheduleOccurrence>, StoreError> {
+        self.inner.get_occurrence(tenant, id)
+    }
+    fn locate_occurrence(&self, id: &OccurrenceId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_occurrence(id)
+    }
+    fn occurrences_for_schedule(
+        &self,
+        tenant: &TenantId,
+        schedule: &ScheduleId,
+    ) -> Result<Vec<ScheduleOccurrence>, StoreError> {
+        self.inner.occurrences_for_schedule(tenant, schedule)
+    }
+    fn commit_occurrence(
+        &mut self,
+        expected: Option<Revision>,
+        occurrence: ScheduleOccurrence,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_occurrence",
+            occurrence,
+            self.inner.commit_occurrence(expected, occurrence.clone())
+        )
+    }
+}
+
+impl ReservationStore for AppendLogStore {
+    fn get_reservation(
+        &self,
+        tenant: &TenantId,
+        id: &ReservationId,
+    ) -> Result<Option<Reservation>, StoreError> {
+        self.inner.get_reservation(tenant, id)
+    }
+    fn locate_reservation(&self, id: &ReservationId) -> Result<Option<TenantId>, StoreError> {
+        self.inner.locate_reservation(id)
+    }
+    fn reservations_for_occurrence(
+        &self,
+        tenant: &TenantId,
+        occurrence: &OccurrenceId,
+    ) -> Result<Vec<Reservation>, StoreError> {
+        self.inner.reservations_for_occurrence(tenant, occurrence)
+    }
+    fn commit_reservation(
+        &mut self,
+        expected: Option<Revision>,
+        reservation: Reservation,
+    ) -> Result<(), StoreError> {
+        delegate!(
+            self,
+            "put_reservation",
+            reservation,
+            self.inner.commit_reservation(expected, reservation.clone())
         )
     }
 }
