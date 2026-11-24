@@ -56,6 +56,26 @@ pub(crate) fn store_err<E: fmt::Debug>(e: E) -> ProjectionError {
 /// access to the world. It cannot be constructed from a
 /// store, a receipt list, or anything a caller could have
 /// fabricated — the reads it performs are the kernel's own.
+///
+/// The no-mutation property is compile-level, and the
+/// Phase 12 hostile review proves it with a doctest that
+/// must NOT compile — a projection attempting the kernel's
+/// mutation path through its read handle:
+///
+/// ```compile_fail
+/// use civic_project::ReadView;
+/// use civic_core::Request;
+///
+/// fn projection_attempts_mutation<S: civic_core::Repository>(
+///     view: &ReadView<'_, S>,
+///     req: &Request,
+/// ) {
+///     // `execute` takes `&mut self`; the view holds only
+///     // `&Kernel`, so this line is the compile error the
+///     // whole projection layer's safety rests on.
+///     view.kernel().execute(req, 0);
+/// }
+/// ```
 pub struct ReadView<'a, S: Repository> {
     kernel: &'a Kernel<S>,
 }
