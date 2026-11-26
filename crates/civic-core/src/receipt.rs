@@ -551,9 +551,15 @@ pub fn verify_chain_jsonl_against_head(input: &str, expected: &ChainHead) -> Res
 /// Verify a per-tenant export against the full chain it was drawn
 /// from. An export is honest iff: every exported receipt appears
 /// in the chain at its own `seq` with an identical content id, the
-/// export preserves chain order, and every receipt in the export
-/// belongs to the named tenant. The full chain itself is verified
-/// first — an export from a broken chain proves nothing.
+/// export preserves chain order, every receipt in the export
+/// belongs to the named tenant, and the export is *complete* — it
+/// holds every receipt the chain holds for that tenant. The
+/// completeness clause is the HR-2a split on this path: a
+/// tail-truncated (or middle-dropped, or empty) export is made of
+/// genuine receipts in order, so the first three clauses alone
+/// pass it; only the count against the chain convicts it. The
+/// full chain itself is verified first — an export from a broken
+/// chain proves nothing.
 pub fn verify_tenant_export(
     chain: &[Receipt],
     export: &[Receipt],
@@ -589,6 +595,14 @@ pub fn verify_tenant_export(
                 ))
             }
         }
+    }
+    let in_chain = chain.iter().filter(|r| &r.tenant == tenant).count() as u64;
+    if export.len() as u64 != in_chain {
+        return Err(format!(
+            "export holds {} of the tenant's {in_chain} receipts in the chain: \
+             the export is incomplete (truncated)",
+            export.len()
+        ));
     }
     Ok(export.len() as u64)
 }

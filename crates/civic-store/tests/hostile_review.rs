@@ -429,6 +429,50 @@ fn tenant_export_rejects_spliced_foreign_receipt() {
     );
 }
 
+/// HR-2c — a tail-truncated tenant export must fail
+/// `verify_tenant_export`. The HR-2a fix closed the
+/// consistency/completeness split for whole-chain exports
+/// (`verify_chain_against_head`) and explicitly left this
+/// path untouched; but every receipt in a shortened export
+/// is genuine, in order, and the tenant's, so the export
+/// verifier's original three clauses passed it — Ok(13) on
+/// a 16-receipt export cut to 13, Ok on a middle-dropped
+/// export, Ok(0) on an empty one (reproduced 2026-11-25
+/// against the unpatched tree). The verifier now also
+/// requires completeness: the export must hold every
+/// receipt the chain holds for the tenant.
+#[test]
+fn tenant_export_rejects_truncated_exports() {
+    let kernel = two_tenant_kernel();
+    let a = TenantId::new(neutral().tenant_id);
+    let chain = kernel.receipts().expect("receipts");
+    let export = kernel.export_receipts(&a).expect("export A");
+    assert!(export.len() >= 4, "export too short to attack");
+    assert_eq!(
+        verify_tenant_export(&chain, &export, &a),
+        Ok(export.len() as u64),
+        "the honest export still verifies"
+    );
+
+    let truncated = &export[..export.len() - 2];
+    assert!(
+        verify_tenant_export(&chain, truncated, &a).is_err(),
+        "tail-truncated export must fail completeness (HR-2c)"
+    );
+
+    let mut holed = export.clone();
+    holed.remove(1);
+    assert!(
+        verify_tenant_export(&chain, &holed, &a).is_err(),
+        "middle-dropped export must fail completeness (HR-2c)"
+    );
+
+    assert!(
+        verify_tenant_export(&chain, &[], &a).is_err(),
+        "empty export must fail completeness for a tenant with receipts (HR-2c)"
+    );
+}
+
 /// HR-3 — mesh op replay across tenants. A validly signed
 /// operation from tenant A presented to a node that hosts
 /// only tenant B: rejected as UnknownTenant before any
